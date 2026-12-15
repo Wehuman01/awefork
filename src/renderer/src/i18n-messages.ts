@@ -337,6 +337,17 @@ export const dict: Record<string, { zh: string; en: string }> = {
   },
   "branch.prevTurn": { zh: "上一回合（←）", en: "Previous turn (←)" },
   "branch.nextTurn": { zh: "下一回合（→）", en: "Next turn (→)" },
+  "branch.findTitle": {
+    zh: "在正文里查找并高亮（{mod}F，焦点在面板时）",
+    en: "Find & highlight in the text ({mod}F with the pane focused)",
+  },
+  "branch.findPlaceholder": {
+    zh: "在这条分支里查找…",
+    en: "Find in this branch…",
+  },
+  "branch.findCount": { zh: "第 {index} / {total} 处", en: "{index} / {total}" },
+  "branch.findPrev": { zh: "上一处（⇧↩）", en: "Previous (⇧↩)" },
+  "branch.findNext": { zh: "下一处（↩）", en: "Next (↩)" },
   "branch.running": { zh: "○ 运行中", en: "○ Running" },
   "branch.chainLabel": { zh: "上文链路", en: "Context chain" },
   "branch.chainOmitted": { zh: "…更早 {n} 个回合", en: "…{n} earlier turns" },

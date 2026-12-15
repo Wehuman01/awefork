@@ -978,7 +978,8 @@ export const turnGraph = computed<TurnGraph>(() => {
  * The canvas story search: the query the search panel edits, and its hits
  * over every turn on the canvas — full prompt bodies, replies, tool names.
  * Living in state (not the component) lets the canvas ring every matching
- * card while the query is active.
+ * card while the query is active — and lets the pane's find bar feed the
+ * same query, so both views light up for one keystroke.
  */
 export const searchQuery = ref("");
 export const storySearchHits = computed<TurnSearchHit[]>(() =>

@@ -202,6 +202,13 @@
         </div>
         <div class="ctx-nav">
           <button
+            type="button"
+            class="nav-btn"
+            :class="{ 'sync-on': findOpen }"
+            :title="t('branch.findTitle', { mod })"
+            @click="toggleFind"
+          >🔍</button>
+          <button
             v-if="compareParentId"
             type="button"
             class="nav-cmp"
@@ -258,6 +265,27 @@
         <span v-if="isRunning" class="ctx-running">{{ t("branch.running") }}</span>
       </div>
 
+      <!-- The find bar: its own row under the head. The head itself is already
+           tight (see the ctx-nav cap) — squeezing a query input in there turned
+           the title into a vertical strip once before. -->
+      <div v-if="findOpen" class="pf-bar">
+        <span class="pf-icon">🔍</span>
+        <input
+          ref="findInputEl"
+          v-model="searchQuery"
+          type="text"
+          :placeholder="t('branch.findPlaceholder')"
+          @keydown.enter="onFindEnter"
+          @keydown.esc.stop="closeFind(true)"
+        />
+        <span v-if="searchQuery.trim()" class="pf-count">{{
+          t("branch.findCount", { index: findIndex + 1, total: paneFindTotal })
+        }}</span>
+        <button type="button" class="pf-nav" :title="t('branch.findPrev')" @click="stepFind(-1)">↑</button>
+        <button type="button" class="pf-nav" :title="t('branch.findNext')" @click="stepFind(1)">↓</button>
+        <button type="button" class="pf-close" :title="t('story.closeTitle')" @click="closeFind(true)">✕</button>
+      </div>
+
       <!-- The marker's meaning in words, on its own row: the head is already
            tight with the nav buttons, and squeezing this in turned the title
            into a vertical strip on a narrow pane. -->
@@ -303,6 +331,8 @@
         :running="isRunning"
         :stream-parts="store.streamParts"
         :error="null"
+        :current-mark-row="findMarkRow"
+        :current-mark-in-row="findMarkInRow"
         @retry="retry"
       >
         <template v-if="isEmptyContext(store.selectedId)" #context>
@@ -394,6 +424,7 @@ import type { DigestGroup } from "../../../shared/digest-types";
 import { buildTurns, type Turn } from "../../../shared/turns";
 import type { ModelChoice, PromptAttachment, SessionSummary } from "../../../shared/types";
 import { dt } from "../digest-i18n";
+import { countTurnMatches, findTermRegex, locateMessageMatch } from "../find";
 import { formatDuration, formatTokens } from "../format";
 import { t } from "../i18n";
 import {
@@ -402,6 +433,7 @@ import {
   parallelGroupBusy,
 } from "../parallel-groups";
 import { pt } from "../parallel-i18n";
+import { modKey } from "../platform-key";
 import { settings } from "../settings";
 import {
   abortRun,
@@ -430,6 +462,7 @@ import {
   resummarizeDigest,
   retryParallelTarget,
   retryTurn,
+  searchQuery,
   selectedSession,
   selectSession,
   selectTurn,
@@ -454,6 +487,7 @@ import CompareComposer from "./compare-composer.vue";
 import DigestResults from "./digest-results.vue";
 import FileChangesCard from "./file-changes-card.vue";
 import InteractionInline from "./interaction-inline.vue";
+import { setPaneFind } from "./markdown-view";
 import MessageList from "./message-list.vue";
 import ParallelResults from "./parallel-results.vue";
 
@@ -474,6 +508,225 @@ function toggleMark(): void {
 
 /** The selected session's tags — identity chips under the pane header. */
 const selectedTags = computed(() => (store.selectedId ? tagsOf(store.selectedId) : []));
+
+// ── 🔍 find in pane ─────────────────────────────────────────────────
+/**
+ * The pane's own find bar. One query, two views: this pane's message list
+ * gets in-text marks (markdown-view via setPaneFind), and the canvas's story
+ * search rings every matching card while the query is up — the ring the
+ * canvas already draws for an active search, now fed from here too. The
+ * counter and the marks share find.ts's chunk walk, so the number never
+ * promises a highlight the DOM cannot show (a hit inside **bold** syntax or
+ * TeX renders nothing to scroll to and is not counted).
+ *
+ * Navigation steps through the whole branch: past a turn's last hit it
+ * selects the next turn (stepTurn), wrapping at both ends. Out of scope on
+ * purpose: the ⇄ compare lens (two independent columns) and the ✦ summary
+ * tabs (a different session's text) — the bar hides there.
+ */
+
+const findOpen = ref(false);
+const findInputEl = ref<HTMLInputElement | null>(null);
+/** 0-based ordinal of the current hit within the BRANCH (all turns). */
+const findIndex = ref(0);
+
+const mod = modKey;
+
+function toggleFind(): void {
+  if (findOpen.value) closeFind(true);
+  else openFind();
+}
+
+function openFind(): void {
+  findOpen.value = true;
+  void nextTick(() => findInputEl.value?.focus());
+}
+
+/** Closes the bar; `clear` also drops the SHARED query — the canvas ring
+ *  and the pane marks go with it. Closing without clearing (a jump from the
+ *  canvas panel folds that panel instead) keeps both alive. */
+function closeFind(clear: boolean): void {
+  findOpen.value = false;
+  if (clear) searchQuery.value = "";
+}
+
+function onFindEnter(event: KeyboardEvent): void {
+  stepFind(event.shiftKey ? -1 : 1);
+}
+
+/** The branch's turns and their per-turn match counts — the walk map. */
+const findTurns = computed(() => {
+  const id = store.selectedId;
+  if (!id) return [];
+  return buildTurns(id, store.messagesBySession[id] ?? []);
+});
+
+const findRegex = computed(() => findTermRegex(searchQuery.value));
+
+const findTurnCounts = computed(() =>
+  searchQuery.value.trim() !== ""
+    ? countTurnMatches(
+        store.messagesBySession[store.selectedId ?? ""] ?? [],
+        findTurns.value,
+        findRegex.value,
+      )
+    : [],
+);
+
+const paneFindTotal = computed(() => findTurnCounts.value.reduce((sum, n) => sum + n, 0));
+
+/** The turn the current hit sits on: first turn whose cumulative count
+ *  passes findIndex. -1 = the index points past the last hit (empty query,
+ *  or the turn list shrank) — no current turn. */
+const findCurrentTurnPos = computed(() => {
+  let cumulative = 0;
+  for (const [turnPos, count] of findTurnCounts.value.entries()) {
+    cumulative += count;
+    if (findIndex.value < cumulative) return turnPos;
+  }
+  return -1;
+});
+
+/** The pane shows ONE turn's messages; ordinal -1 hides the current mark
+ *  (hit on another turn / no hits / query cleared). */
+const paneFindOrdinal = computed(() => {
+  const turnPos = findCurrentTurnPos.value;
+  if (turnPos < 0) return -1;
+  let before = 0;
+  for (let i = 0; i < turnPos; i += 1) before += findTurnCounts.value[i] ?? 0;
+  return findIndex.value - before;
+});
+
+/**
+ * The current hit placed against the PANE'S OWN ROWS (paneMessages): which
+ * row and which mark inside it. locateMessageMatch walks the same chunks
+ * the renderer highlights, so the placement and the DOM agree by
+ * construction; null → both props read -1 and no row flags anything.
+ */
+const findMarkPlacement = computed(() =>
+  locateMessageMatch(paneMessages.value, paneFindOrdinal.value, findRegex.value),
+);
+const findMarkRow = computed(() => findMarkPlacement.value?.rowIndex ?? -1);
+const findMarkInRow = computed(() => findMarkPlacement.value?.markIndex ?? -1);
+
+/**
+ * Push the matcher into markdown-view before it paints. Compare mode clears
+ * the matcher — cmp cells share the renderer, and a stale query would mark
+ * their text too. The query itself is the SHARED canvas state (searchQuery):
+ * the find bar and the canvas panel are two editors of one term set, so a
+ * jump from the canvas keeps both views lit without this bar being open.
+ */
+watch(
+  [findRegex, () => store.compare] as const,
+  ([regex, compare]) => {
+    setPaneFind(compare ? null : regex);
+  },
+  { immediate: true },
+);
+
+/** The pane renders the current hit's turn only when the pane's turn is that
+ *  turn; a hit elsewhere needs selectTurn (via stepFind) first. */
+const paneShowsCurrentTurn = computed(() => {
+  const pos = findCurrentTurnPos.value;
+  return pos >= 0 && pane.value?.index === pos;
+});
+
+/**
+ * Jump to the current hit's mark. The class flag lands from the watcher's
+ * nextTick AFTER the marks repaint; a same-turn step repaints within a
+ * frame or two, a cross-turn step also waits for the turn switch (async
+ * selectTurn + the pane's message mount). So: poll the DOM for the flag,
+ * bounded — the fallback keeps a hit that never renders (0 marks on this
+ * turn) from hanging the walk.
+ */
+async function scrollCurrentHitIntoView(): Promise<void> {
+  const list = document.querySelector(".context .message-list");
+  if (!list) return;
+  for (let frame = 0; frame < 120; frame += 1) {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    if (list.querySelector(".pf-current")) break;
+  }
+  const mark = list.querySelector(".pf-current");
+  mark?.scrollIntoView({ block: "center", behavior: "smooth" });
+}
+
+// Keep the highlight honest when the turn's messages change under an active
+// query (a stream appends, a server refresh swaps rows): re-walk and clamp.
+watch(findTurnCounts, (counts) => {
+  const total = counts.reduce((sum, n) => sum + n, 0);
+  if (findIndex.value >= total) findIndex.value = total > 0 ? total - 1 : 0;
+});
+
+/**
+ * One step along the branch. The counts decide everything: which turn the
+ * ordinal lands in, whether the pane must switch turns first (and where the
+ * pane's opening scroll — message-list's prompt anchor — will start it).
+ */
+function stepFind(delta: number): void {
+  const total = paneFindTotal.value;
+  if (total === 0) return;
+  const counts = findTurnCounts.value;
+  const turnPos = findCurrentTurnPos.value;
+  // Same-turn hop: the pane already shows this turn; the ordinal shift alone
+  // re-renders the marks, then the current one scrolls into view.
+  if (turnPos >= 0 && pane.value?.index === turnPos) {
+    findIndex.value = (findIndex.value + delta + total) % total;
+    void scrollCurrentHitIntoView();
+    return;
+  }
+  // Cross-turn: pick the neighbouring turn with hits (wrapping), move the
+  // pane to it, and park the ordinal at that turn's first (or last) hit.
+  const dir = delta >= 0 ? 1 : -1;
+  const n = counts.length;
+  let target = -1;
+  let before = 0;
+  let targetCount = 0;
+  for (let step = 1; step <= n; step += 1) {
+    const pos = (turnPos + dir * step + n * 2) % n;
+    if ((counts[pos] ?? 0) === 0) continue;
+    target = pos;
+    targetCount = counts[pos] ?? 0;
+    before = 0;
+    for (let i = 0; i < pos; i += 1) before += counts[i] ?? 0;
+    break;
+  }
+  if (target < 0) return;
+  const turn = findTurns.value[target];
+  if (!turn) return;
+  findIndex.value = before + (delta >= 0 ? 0 : targetCount - 1);
+  const node = turnGraph.value.nodes.find(
+    (item) => item.id === `${turn.sessionId}:${turn.messageId}`,
+  );
+  if (node) void selectTurn(node);
+  void scrollCurrentHitIntoView();
+}
+
+/** ⌘F opens the pane's find when the reader is already in the pane (the
+ *  canvas's own ⌘F handler in story-search skips typing targets, so the
+ *  two never fight over the same keystroke). */
+function onFindKeydown(event: KeyboardEvent): void {
+  if (event.key.toLowerCase() !== "f" || !(event.metaKey || event.ctrlKey)) return;
+  // The target can be window/document when nothing holds focus — instanceof
+  // before .closest, which threw on exactly that dispatch.
+  const target = event.target;
+  const isTyping =
+    target instanceof HTMLElement &&
+    (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+  const inPane = target instanceof HTMLElement && target.closest(".context") !== null;
+  if (isTyping || !inPane) return;
+  // Compare mode renders two columns; the find bar would highlight only one.
+  if (store.compare) return;
+  event.preventDefault();
+  openFind();
+}
+
+onMounted(() => window.addEventListener("keydown", onFindKeydown));
+onUnmounted(() => {
+  window.removeEventListener("keydown", onFindKeydown);
+  // Unmounting the pane must not leave the module-level matcher marking some
+  // other surface's markdown (cmp cells render MarkdownView too).
+  setPaneFind(null);
+});
 
 const chatInputEl = ref<{ focus: () => void } | null>(null);
 const parallelSending = ref(false);

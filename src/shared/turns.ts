@@ -38,9 +38,10 @@ export interface Turn {
  * Rows of the turn opened by `userMessageId`: from that user message up to
  * (not including) the next one. null when no such user row exists. Shared by
  * the pane's turn view and turn deletion — both need exactly one turn's rows.
+ * Only `id` and `role` are read, so any message shape with those two works.
  */
 export function turnMessageRange(
-  messages: ChatMessage[],
+  messages: readonly { id: string; role: string }[],
   userMessageId: string,
 ): { start: number; end: number } | null {
   const start = messages.findIndex((m) => m.id === userMessageId);

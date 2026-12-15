@@ -1,7 +1,7 @@
 <template>
   <section class="message-list" ref="listEl">
     <slot name="context" />
-    <article v-for="message in messages" :key="message.id" class="message" :class="message.role">
+    <article v-for="(message, i) in messages" :key="message.id" class="message" :class="message.role">
       <template v-if="message.role === 'user'">
         <!-- compression marker row: not conversation content, a divider marking
              "the earlier history has been folded into a summary" -->
@@ -13,9 +13,9 @@
           <div class="user-body">
             <details v-if="message.id === collapsedUserMessageId" class="message-source-input">
               <summary>{{ collapsedUserMessageLabel }}</summary>
-              <MarkdownView :source="message.text" user />
+              <MarkdownView :source="message.text" user :current-mark-index="markIndex(i)" />
             </details>
-            <MarkdownView v-else :source="message.text" user />
+            <MarkdownView v-else :source="message.text" user :current-mark-index="markIndex(i)" />
             <p v-if="message.attachmentNames.length > 0" class="att-row">
               <button
                 v-for="(name, i) in message.attachmentNames"
@@ -51,7 +51,7 @@
               <summary class="thought-toggle">Thought</summary>
               <div class="thought-body"><MarkdownView :source="message.thinking" /></div>
             </details>
-            <MarkdownView v-if="message.text" :source="message.text" />
+            <MarkdownView v-if="message.text" :source="message.text" :current-mark-index="markIndex(i)" />
             <p v-else-if="message.error" class="message-text run-error">
               {{ t("msg.runFailed", { error: message.error }) }}
             </p>
@@ -155,7 +155,22 @@ const props = defineProps<{
   error: string | null;
   collapsedUserMessageId?: string | null;
   collapsedUserMessageLabel?: string;
+  /** The find bar's current-hit placement: which ROW carries the current
+   *  mark and which of that row's marks it is (branch-context computes both
+   *  from find.ts's walk). The row's MarkdownView flags its own mark —
+   *  sibling instances render separately, so a pane-wide counter would lie.
+   *  -1 = the current hit is elsewhere or no find is active. */
+  currentMarkRow?: number;
+  currentMarkInRow?: number;
 }>();
+
+/**
+ * This row's current-mark index, or -1: the MarkdownView flags its own
+ * marks per walk, so each row needs only its own answer.
+ */
+function markIndex(index: number): number {
+  return props.currentMarkRow === index ? (props.currentMarkInRow ?? -1) : -1;
+}
 
 /** A failed reply row offers its own retry jump; the host opens the draft. */
 const emit = defineEmits<{ retry: [] }>();

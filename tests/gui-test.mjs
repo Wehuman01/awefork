@@ -539,6 +539,166 @@ try {
   await retry(() => cdp.evaluate(`document.querySelector(".ss-box .ss-close").click()`), 5000, "close the search");
   await retry(() => cdp.evaluate(`!document.querySelector(".ss-box")`), 5000, "search box closed");
 
+  // 4i. Find-in-pane: the context pane's find bar shares the canvas query —
+  //     typing rings matching cards while the marks land in the pane's
+  //     markdown; the counter, the marks and the current ring agree; a jump
+  //     from the canvas search keeps the query alive (panel folds, pill
+  //     count, pane marks). The demo boots onto the newest story, so the
+  //     hero turn (w1, then w2 across an Enter step) is reached the way a
+  //     user reaches it: through the story search's own jump.
+  await retry(
+    () =>
+      cdp.evaluate(
+        `window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true }))`,
+      ),
+    5000,
+    "open the story search",
+  );
+  await retry(() => cdp.evaluate(fillInput(".ss-box input", "hero")), 5000, "type the story query");
+  const jwtHit = await retry(async () => {
+    const hit = await cdp.evaluate(`(() => {
+      const rows = [...document.querySelectorAll(".ss-hit")];
+      const row = rows.find((el) => el.querySelector(".ss-field")?.textContent === "提问");
+      return row ? { title: row.querySelector(".ss-hit-title")?.textContent ?? "" } : null;
+    })()`);
+    if (!hit) throw new Error(`no prompt hit yet: ${JSON.stringify(hit)}`);
+    return hit;
+  }, 5000, "jwt hits ready");
+  check(
+    "the story search finds the hero turn's prompt",
+    jwtHit.title.includes("首页 hero 区怎么改"),
+    JSON.stringify(jwtHit),
+  );
+  await cdp.evaluate(`[...document.querySelectorAll(".ss-hit")].find((el) => el.querySelector(".ss-field")?.textContent === "提问").click()`);
+  // The jump lands on turn w1; wait for the pane to name it.
+  await retry(async () => {
+    const sub = await cdp.evaluate(`document.querySelector(".ctx-sub")?.textContent ?? ""`);
+    if (!sub.includes("回合 1/")) throw new Error(`pane not on the hero turn: ${sub}`);
+  }, 5000, "pane lands on the hero turn");
+
+  // Now the find bar on top of that turn.
+  await retry(() => cdp.evaluate(`document.querySelector(".ctx-nav .nav-btn").click()`), 5000, "open the find bar");
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".pf-bar input"))`), 5000, "find bar open");
+  await retry(() => cdp.evaluate(fillInput(".pf-bar input", "hero")), 5000, "type the find query");
+  const findState = await retry(async () => {
+    const state = await cdp.evaluate(`(() => {
+      const list = document.querySelector(".context .message-list");
+      const bar = document.querySelector(".pf-bar");
+      return {
+        marks: document.querySelectorAll(".message-list mark.pf-hit").length,
+        current: Boolean(document.querySelector(".message-list mark.pf-current")),
+        count: bar?.querySelector(".pf-count")?.textContent ?? "",
+        canvasHits: document.querySelectorAll(".turn.hit").length,
+        inViewport: (() => {
+          const mark = document.querySelector(".message-list mark.pf-current");
+          const box = list?.getBoundingClientRect();
+          if (!mark || !box) return false;
+          const r = mark.getBoundingClientRect();
+          return r.top >= box.top && r.bottom <= box.bottom;
+        })(),
+      };
+    })()`);
+    if (state.marks < 1 || !state.current) throw new Error(`marks not ready: ${JSON.stringify(state)}`);
+    return state;
+  }, 5000, "find marks");
+  check("find marks land in the pane's markdown", findState.marks >= 1, JSON.stringify(findState));
+  check("the current hit carries the butter ring", findState.current === true);
+  check(
+    "the counter names a hit inside the pane",
+    findState.count.includes("1"),
+    findState.count,
+  );
+  check(
+    "typing in the find bar rings the canvas cards too",
+    findState.canvasHits > 0,
+    JSON.stringify(findState),
+  );
+  check(
+    "the current mark sits inside the message list's box",
+    findState.inViewport === true,
+    JSON.stringify(findState),
+  );
+
+  // Enter walks to the next hit; the counter must advance.
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter" });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter" });
+  await retry(async () => {
+    const count = await cdp.evaluate(
+      `document.querySelector(".pf-bar .pf-count")?.textContent ?? ""`,
+    );
+    if (!count.includes("2")) throw new Error(`counter stuck: ${count}`);
+  }, 5000, "find counter advance");
+  check("Enter steps to the next hit", true);
+
+  // Closing the bar clears the marks AND the canvas ring.
+  await retry(() => cdp.evaluate(`document.querySelector(".pf-bar .pf-close").click()`), 5000, "close the find bar");
+  await retry(async () => {
+    const gone = await cdp.evaluate(`({
+      marks: document.querySelectorAll(".message-list mark.pf-hit").length,
+      bar: Boolean(document.querySelector(".pf-bar")),
+      canvasHits: document.querySelectorAll(".turn.hit").length,
+    })`);
+    if (gone.marks > 0 || gone.bar || gone.canvasHits > 0) {
+      throw new Error(`close not clean: ${JSON.stringify(gone)}`);
+    }
+  }, 5000, "find cleared");
+  check("closing the find bar clears the marks and the canvas ring", true);
+
+  // Canvas search → jump with the panel still up: the panel folds, the pill
+  // keeps the hit count, and the pane's marks render with the inherited
+  // query (no find bar open).
+  await retry(
+    () =>
+      cdp.evaluate(
+        `window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true }))`,
+      ),
+    5000,
+    "open the story search again",
+  );
+  await retry(() => cdp.evaluate(fillInput(".ss-box input", "hero")), 5000, "type the canvas query");
+  await retry(async () => {
+    const hits = await cdp.evaluate(`document.querySelectorAll(".ss-hit").length`);
+    if (hits < 1) throw new Error("no canvas hits");
+  }, 5000, "canvas hits ready");
+  await cdp.evaluate(`document.querySelectorAll(".ss-hit")[0].click()`);
+  const inherited = await retry(async () => {
+    const state = await cdp.evaluate(`(() => {
+      const pill = document.querySelector(".panel-pill");
+      return {
+        box: Boolean(document.querySelector(".ss-box")),
+        pillCount: Boolean(pill?.querySelector(".ss-pill-count")),
+        marks: document.querySelectorAll(".message-list mark.pf-hit").length,
+        barClosed: !document.querySelector(".pf-bar"),
+      };
+    })()`);
+    if (!state.pillCount || state.marks < 1) throw new Error(`inherit pending: ${JSON.stringify(state)}`);
+    return state;
+  }, 5000, "query inheritance");
+  check(
+    "a canvas jump keeps the query: pill count + pane marks, no panels",
+    inherited.box === false && inherited.marks >= 1 && inherited.barClosed === true,
+    JSON.stringify(inherited),
+  );
+  // Then clean up: open the canvas panel once and close it for real.
+  await retry(
+    () =>
+      cdp.evaluate(
+        `window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true }))`,
+      ),
+    5000,
+    "reopen the story search",
+  );
+  await retry(() => cdp.evaluate(`document.querySelector(".ss-box .ss-close").click()`), 5000, "final close");
+  await retry(async () => {
+    const left = await cdp.evaluate(`({
+      box: Boolean(document.querySelector(".ss-box")),
+      pill: Boolean(document.querySelector(".ss-pill-count")),
+      marks: document.querySelectorAll(".message-list mark.pf-hit").length,
+    })`);
+    if (left.box || left.pill || left.marks > 0) throw new Error(`leftover: ${JSON.stringify(left)}`);
+  }, 5000, "query fully cleared");
+  check("closing the canvas panel clears the inherited query for good", true);
+
   // 5. Fork flow: ＋ on a mid turn opens a draft; sending grows a new branch.
   await retry(() => cdp.evaluate(`document.querySelectorAll(".turn .add-chip")[0].click()`), 5000, "open draft");
   const draft = await retry(

@@ -3575,6 +3575,94 @@ html[data-density="compact"] .sess-snips {
   align-items: flex-start;
 }
 
+/* ── 🔍 find-in-pane bar — its own row under the ctx-head ───────────── */
+.pf-bar {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 7px;
+  align-items: center;
+  margin: 8px 12px 0;
+  border: 1.5px solid var(--primary-border);
+  background: var(--glass-strong);
+  border-radius: 12px;
+  padding: 5px 8px;
+}
+
+.pf-bar:focus-within {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.pf-icon {
+  flex: 0 0 auto;
+  font-size: 12px;
+}
+
+.pf-bar input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 12.5px;
+}
+
+.pf-bar input::placeholder {
+  color: var(--ink-faint);
+}
+
+.pf-count {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+.pf-nav {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  flex: 0 0 auto;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.pf-nav:hover {
+  background: var(--primary-soft);
+  color: var(--primary-deep);
+}
+
+.pf-close {
+  width: 20px;
+  height: 22px;
+  flex: 0 0 auto;
+  color: var(--ink-faint);
+  font-size: 11px;
+}
+
+.pf-close:hover {
+  color: var(--primary-deep);
+}
+
+/* Hits inside the rendered markdown and code blocks. The butter ring marks
+   the CURRENT hit — the butter already means "search hit" on canvas cards
+   (.turn.hit), so the meaning travels intact between the two views. */
+mark.pf-hit {
+  background: var(--primary-soft);
+  color: var(--primary-deep);
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+mark.pf-hit.pf-current {
+  outline: 2px solid var(--butter);
+  outline-offset: 1px;
+  background: var(--butter);
+  color: var(--ink);
+}
+
 .ctx-icon {
   width: 30px;
   height: 30px;
@@ -6298,6 +6386,18 @@ code.md-code {
   padding: 12px;
   font-size: 12px;
   color: var(--ink-faint);
+  text-align: center;
+}
+
+/* Hit count riding the collapsed search pill — the pane's find bar keeps
+   the query alive after the panel folds, and the pill says so. */
+.ss-pill-count {
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-deep);
+  font-size: 10.5px;
   text-align: center;
 }
 

@@ -5,7 +5,7 @@
     class="panel-pill"
     :title="t('story.openTitle')"
     @click="openSearch"
-  >{{ t("story.openButton") }}</button>
+  >{{ t("story.openButton") }}<span v-if="!open && searchQuery.trim()" class="ss-pill-count">{{ storySearchHits.length }}</span></button>
   <div v-else class="story-search">
     <div class="ss-box">
       <span class="ss-icon">🔍</span>
@@ -72,6 +72,11 @@ const emit = defineEmits<{ jump: [node: TurnNode] }>();
 const open = ref(false);
 const inputEl = ref<HTMLInputElement | null>(null);
 
+/** True while this panel owns the shared query visually (box open). The
+ *  pane's find bar writes searchQuery too — the canvas rings hits either
+ *  way — but the box only renders when opened as a panel. */
+const ownsQuery = open;
+
 const nodeById = computed(() => new Map(turnGraph.value.nodes.map((n) => [n.id, n])));
 
 function titleOf(hit: TurnSearchHit): string {
@@ -113,12 +118,27 @@ function jump(hit: TurnSearchHit): void {
   if (!node) return;
   void selectTurn(node);
   emit("jump", node);
-  close();
+  // The panel folds but the QUERY LIVES ON: the canvas keeps ringing the
+  // matching cards (the pill shows the hit count), and the pane's find bar
+  // inherits the same terms — the jump's target turn opens pre-highlighted
+  // instead of dropping the reader at the top of a 22k-token reply.
+  open.value = false;
 }
 
 // ⌘/Ctrl+F opens the story search from anywhere in the app.
 function onKeydown(event: KeyboardEvent): void {
   if (event.key.toLowerCase() !== "f" || !(event.metaKey || event.ctrlKey)) return;
+  // Typing targets keep their own ⌘F habits (the pane's find bar handles
+  // those), and a reader already inside the context pane gets the pane's
+  // find bar, not the canvas panel — the pane's handler answers this first.
+  // The target can be window/document (no .closest) when nothing holds
+  // focus; instanceof guards the probe without claiming anything about it.
+  const target = event.target;
+  const isTyping =
+    target instanceof HTMLElement &&
+    (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+  const inPane = target instanceof HTMLElement && target.closest(".context") !== null;
+  if (isTyping || inPane) return;
   event.preventDefault();
   openSearch();
 }

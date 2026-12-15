@@ -8,8 +8,9 @@
  * chat-pane reading of a hard-wrapped model reply.
  */
 
-import { defineComponent, h, type VNode, type VNodeChild } from "vue";
+import { defineComponent, h, ref, type VNode, type VNodeChild } from "vue";
 import { isLocalPath } from "../../../shared/local-path";
+import { splitOnTerm, type TextSeg } from "../find";
 import { t } from "../i18n";
 import {
   downgradeUserBlocks,
@@ -39,18 +40,73 @@ function openLink(event: MouseEvent, href: string): void {
   });
 }
 
+/** The pane's active find terms. Set by branch-context's find bar; null =
+ *  no find active, every chunk renders whole. REACTIVE: the render walks
+ *  read `.value` inside MarkdownView's render function, so a matcher change
+ *  invalidates every rendered markdown surface — a plain module variable
+ *  would set nothing off and the marks would never appear (the pane's props
+ *  did not change). */
+const findMatcher = ref<RegExp | null>(null);
+/** Set by MarkdownView's render: the row-relative mark index to flag as the
+ *  CURRENT hit. Per-instance by construction — one instance renders one
+ *  message row, and its walk resets the counter at the top. */
+let findCurrentOrdinal = -1;
+/** Marks rendered so far in this walk; reset per MarkdownView render. */
+let markOrdinal = 0;
+
+/** The find bar calls this on every query/state change before the next paint. */
+export function setPaneFind(matcher: RegExp | null): void {
+  // Same value → no reactive notify; a fresh RegExp instance per query
+  // change always differs, so the marks repaint exactly when terms change.
+  if (findMatcher.value !== matcher) findMatcher.value = matcher;
+}
+
+/** The mark vnode for a hit segment: tracks the walk's ordinal counter and
+ *  flags the CURRENT hit. */
+function hitNode(text: string): VNode {
+  const ordinal = markOrdinal++;
+  const current = ordinal === findCurrentOrdinal;
+  return h("mark", { class: current ? "pf-hit pf-current" : "pf-hit" }, text);
+}
+
+/** One text/code chunk → plain text and mark spans, in order. */
+function segNodes(segs: TextSeg[]): VNodeChild[] {
+  return segs.map((seg) => (seg.hit ? hitNode(seg.text) : seg.text));
+}
+
+/** A chunk's segments woven with the paragraph's hard line breaks: `seg.text`
+ *  splits on "\n" into <br>-separated runs; a hit never contains one, so a
+ *  hit segment always emits whole. */
+function breakNodes(segs: TextSeg[]): VNodeChild[] {
+  const out: VNodeChild[] = [];
+  let first = true;
+  for (const seg of segs) {
+    if (seg.hit) {
+      if (!first) out.push(h("br"));
+      out.push(hitNode(seg.text));
+      first = false;
+      continue;
+    }
+    for (const run of seg.text.split("\n")) {
+      if (!first) out.push(h("br"));
+      if (run !== "") out.push(run);
+      first = false;
+    }
+  }
+  return out;
+}
+
 function renderInline(nodes: readonly MdInline[]): VNodeChild[] {
   const out: VNodeChild[] = [];
   for (const node of nodes) {
     switch (node.kind) {
       case "text":
-        for (const [j, seg] of node.text.split("\n").entries()) {
-          if (j > 0) out.push(h("br"));
-          if (seg !== "") out.push(seg);
-        }
+        out.push(...breakNodes(splitOnTerm(node.text, findMatcher.value)));
         break;
       case "code":
-        out.push(h("code", { class: "md-code" }, node.text));
+        out.push(
+          h("code", { class: "md-code" }, segNodes(splitOnTerm(node.text, findMatcher.value))),
+        );
         break;
       case "math":
         out.push(
@@ -108,7 +164,11 @@ function renderBlock(block: MdBlock): VNode {
     case "heading":
       return h(`h${Math.min(block.level, 6)}`, { class: "md-h" }, renderInline(block.inline));
     case "code":
-      return h(CodeBlock, { lang: block.lang, code: block.code });
+      return h(CodeBlock, {
+        lang: block.lang,
+        code: block.code,
+        segs: splitOnTerm(block.code, findMatcher.value),
+      });
     case "mathBlock":
       return h("div", { class: "md-math md-math-display", innerHTML: renderTex(block.tex, true) });
     case "hr":
@@ -152,17 +212,28 @@ export const MarkdownView = defineComponent({
     /** Render as the user's own prompt: downgrade headings/tables/math to
      *  plain content (downgradeUserBlocks) instead of reply typography. */
     user: { type: Boolean, default: false },
+    /** Which of THIS row's find marks is the current hit (branch-context's
+     *  pane passes it; -1/undefined = none). The renderer counts its own
+     *  marks per walk — one instance renders one message row, so the
+     *  per-instance ordinal is exactly the row-relative index. */
+    currentMarkIndex: { type: Number, default: -1 },
   },
   setup(props) {
     // Re-parsing per render is O(reply length) with a tiny constant — fine
-    // even for every streamed frame of a long reply.
+    // even for every streamed frame of a long reply. Reading findMatcher
+    // inside the walk ties every rendered surface to the find bar: a query
+    // change re-marks them all in the same patch pass.
     return () => {
       const blocks = parseMarkdown(props.source);
-      return h(
+      findCurrentOrdinal = props.currentMarkIndex;
+      markOrdinal = 0;
+      const tree = h(
         "div",
         { class: "md" },
         (props.user ? downgradeUserBlocks(blocks) : blocks).map(renderBlock),
       );
+      findCurrentOrdinal = -1;
+      return tree;
     };
   },
 });
