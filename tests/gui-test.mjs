@@ -153,6 +153,22 @@ const fillInput = (selector, text) => `(() => {
   return true;
 })()`;
 
+/** Paste a text file whose read remains pending until the test releases it. */
+const pasteDeferredTextFile = (selector, resolverName, filename) => `(() => {
+  const el = document.querySelector(${JSON.stringify(selector)});
+  if (!el) throw new Error("missing " + ${JSON.stringify(selector)});
+  const file = new File(["pending"], ${JSON.stringify(filename)}, { type: "text/plain" });
+  Object.defineProperty(file, "text", {
+    value: () => new Promise((resolve) => { window[${JSON.stringify(resolverName)}] = resolve; }),
+  });
+  const transfer = new DataTransfer();
+  transfer.items.add(file);
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", { value: transfer });
+  el.dispatchEvent(event);
+  return true;
+})()`;
+
 let failures = 0;
 function check(name, ok, detail = "") {
   if (ok) {
@@ -629,6 +645,22 @@ try {
     if (!count.includes("2")) throw new Error(`counter stuck: ${count}`);
   }, 5000, "find counter advance");
   check("Enter steps to the next hit", true);
+  const crossedTurn = await retry(async () => {
+    const state = await cdp.evaluate(`(() => ({
+      turn: document.querySelector(".ctx-sub")?.textContent ?? "",
+      count: document.querySelector(".pf-bar .pf-count")?.textContent ?? "",
+      current: Boolean(document.querySelector(".context .message-list mark.pf-current")),
+    }))()`);
+    if (!state.turn.includes("回合 2/") || !state.current) {
+      throw new Error(`find did not land on the next turn: ${JSON.stringify(state)}`);
+    }
+    return state;
+  }, 5000, "find lands on the next turn");
+  check(
+    "cross-turn find navigation updates both pane and current mark",
+    crossedTurn.count.includes("2"),
+    JSON.stringify(crossedTurn),
+  );
 
   // Closing the bar clears the marks AND the canvas ring.
   await retry(() => cdp.evaluate(`document.querySelector(".pf-bar .pf-close").click()`), 5000, "close the find bar");
@@ -1578,6 +1610,121 @@ try {
   } finally {
     await cdp.send("Emulation.clearDeviceMetricsOverride");
   }
+
+  // 9. Attachment conversion is part of the send transaction: neither the
+  //    right pane, canvas draft nor compare composer may send while a pasted
+  //    file is still being read. The text-file read is held open by the test
+  //    so the disabled state is observed, not raced.
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".chat-input textarea"))`), 5000, "right pane ready");
+  await cdp.evaluate(fillTextarea(".chat-input textarea", "right-pane attachment gate"));
+  await cdp.evaluate(pasteDeferredTextFile(".chat-input textarea", "__guiRightTextReady", "right-slow.txt"));
+  await retry(
+    () => cdp.evaluate(`typeof window.__guiRightTextReady === "function"`),
+    5000,
+    "right-pane attachment read started",
+  );
+  const rightBlocked = await cdp.evaluate(`document.querySelector(".chat-input .send")?.disabled ?? null`);
+  check("right-pane send is disabled during attachment conversion", rightBlocked === true);
+  await cdp.evaluate(`window.__guiRightTextReady("converted right attachment")`);
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".chat-input .att-chip"))`), 5000, "right attachment staged");
+  const rightReady = await cdp.evaluate(`document.querySelector(".chat-input .send")?.disabled ?? null`);
+  check("right-pane send becomes available after conversion", rightReady === false);
+  await cdp.evaluate(`document.querySelector(".chat-input .att-x")?.click()`);
+  await cdp.evaluate(fillTextarea(".chat-input textarea", ""));
+
+  await cdp.evaluate(`(() => {
+    if (!document.querySelector(".draft")) document.querySelector(".turn .add-chip")?.click();
+  })()`);
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".draft textarea"))`), 5000, "canvas draft ready");
+  await cdp.evaluate(fillTextarea(".draft textarea", "canvas attachment gate"));
+  await cdp.evaluate(pasteDeferredTextFile(".draft textarea", "__guiCanvasTextReady", "canvas-slow.txt"));
+  await retry(
+    () => cdp.evaluate(`typeof window.__guiCanvasTextReady === "function"`),
+    5000,
+    "canvas attachment read started",
+  );
+  const canvasBlocked = await cdp.evaluate(`document.querySelector(".draft .send-btn")?.disabled ?? null`);
+  check("canvas draft send is disabled during attachment conversion", canvasBlocked === true);
+  await cdp.evaluate(`window.__guiCanvasTextReady("converted canvas attachment")`);
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".draft .att-chip"))`), 5000, "canvas attachment staged");
+  const canvasReady = await cdp.evaluate(`document.querySelector(".draft .send-btn")?.disabled ?? null`);
+  check("canvas draft send becomes available after conversion", canvasReady === false);
+  await cdp.evaluate(`document.querySelector(".draft .att-x")?.click()`);
+  await cdp.evaluate(fillTextarea(".draft textarea", ""));
+  await cdp.evaluate(`document.querySelector(".draft textarea")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+
+  // Open a real same-project comparison through the sidebar's context menu.
+  await cdp.evaluate(`(() => {
+    const groups = new Map();
+    for (const row of document.querySelectorAll(".sess")) {
+      let sessionRow = row.closest(".sess-row");
+      while (sessionRow?.previousElementSibling && !sessionRow.previousElementSibling.classList.contains("proj-row")) {
+        sessionRow = sessionRow.previousElementSibling;
+      }
+      const project = sessionRow?.previousElementSibling?.querySelector(".proj");
+      if (!project) continue;
+      const items = groups.get(project.title) ?? [];
+      items.push(row);
+      groups.set(project.title, items);
+    }
+    const pair = [...groups.values()].find((items) => items.length >= 2);
+    if (!pair) throw new Error("no visible same-project session pair: " + JSON.stringify([...groups].map(([project, rows]) => [project, rows.map((row) => row.title)])));
+    window.__guiComparePair = pair.slice(0, 2).map((row) => row.title);
+    pair[0].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 90, clientY: 90 }));
+  })()`);
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".ctx-menu"))`), 5000, "session context menu");
+  await cdp.evaluate(`(() => {
+    const item = [...document.querySelectorAll(".ctx-menu-item")].find((button) => /对比|Compare/.test(button.textContent ?? ""));
+    if (!item) throw new Error("compare menu item missing");
+    item.click();
+  })()`);
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".pick-banner"))`), 5000, "compare pick armed");
+  await cdp.evaluate(`(() => {
+    const branch = [...document.querySelectorAll(".sess")].find((row) => row.title === window.__guiComparePair?.[1]);
+    if (!branch) throw new Error("second compare session row missing");
+    branch.click();
+  })()`);
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".cmp-composer textarea"))`), 10_000, "compare composer ready");
+
+  await cdp.evaluate(fillTextarea(".cmp-composer textarea", "compare attachment gate"));
+  await cdp.evaluate(pasteDeferredTextFile(".cmp-composer textarea", "__guiCompareTextReady", "compare-slow.txt"));
+  await retry(
+    () => cdp.evaluate(`typeof window.__guiCompareTextReady === "function"`),
+    5000,
+    "compare attachment read started",
+  );
+  const compareBlocked = await cdp.evaluate(`document.querySelector(".cmp-composer .send")?.disabled ?? null`);
+  check("compare send is disabled during attachment conversion", compareBlocked === true);
+  await cdp.evaluate(`window.__guiCompareTextReady("converted compare attachment")`);
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".cmp-composer .att-chip"))`), 5000, "compare attachment staged");
+  const compareReady = await cdp.evaluate(`document.querySelector(".cmp-composer .send")?.disabled ?? null`);
+  check("compare send becomes available after conversion", compareReady === false);
+
+  // Edit immediately after submitting, before the mocked main-process prompt
+  // calls can acknowledge. The receipt must only clear the submitted snapshot.
+  const compareSent = `compare-submit-${Date.now()}`;
+  const compareLater = `compare-later-${Date.now()}`;
+  await cdp.evaluate(`(() => {
+    const input = document.querySelector(".cmp-composer textarea");
+    const send = document.querySelector(".cmp-composer .send");
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(input, ${JSON.stringify(compareSent)});
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    send.click();
+    setter.call(input, ${JSON.stringify(compareLater)});
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await retry(async () => {
+    const sendState = await cdp.evaluate(`({
+      targets: document.querySelectorAll(".cmp-target-running").length,
+      text: document.querySelector(".cmp-composer textarea")?.value ?? null,
+      attachment: document.querySelectorAll(".cmp-composer .att-chip").length,
+    })`);
+    if (sendState.targets !== 0 || sendState.text !== compareLater || sendState.attachment !== 1) {
+      throw new Error(`compare receipt changed the newer draft: ${JSON.stringify(sendState)}`);
+    }
+  }, 30_000, "compare sends settle without spending newer edits");
+  check("compare send receipt preserves later text and attachments", true);
 
 } catch (error) {
   failures += 1;

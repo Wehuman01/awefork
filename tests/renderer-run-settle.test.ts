@@ -166,6 +166,23 @@ describe("renderer message updates", () => {
     expect(h.state.turnGraph.value).toBe(graph);
   });
 
+  it("marks historical pane turns as not following the live tip", async () => {
+    const h = await bootState({
+      rows: [
+        USER_ROW,
+        assistantRow(null),
+        { ...USER_ROW, id: "m3", text: "第二条问题" },
+        { ...assistantRow(null), id: "m4", text: "第二条回答" },
+      ],
+    });
+    await h.state.selectSession("s1");
+    h.state.selectTurnByMessageId("m1");
+
+    expect(h.state.paneFollowsTip.value).toBe(false);
+    await h.state.selectSession("s1");
+    expect(h.state.paneFollowsTip.value).toBe(true);
+  });
+
   it.each([
     { text: "new reply" },
     { thinking: "new reasoning" },
@@ -315,6 +332,7 @@ describe("renderer message updates", () => {
     const h = await bootState();
     await h.state.selectSession("s1");
     await h.state.sendPromptTo("s1", "继续");
+    h.send({ type: "message.started", sessionId: "s1", messageId: "m2" });
     h.setRows([USER_ROW, assistantRow(null), { ...USER_ROW, id: "m3", text: "继续" }]);
     await vi.advanceTimersByTimeAsync(1500);
     expect(h.store.messagesBySession.s1?.some((m) => m.id.startsWith("local_"))).toBe(false);
@@ -325,6 +343,7 @@ describe("renderer message updates", () => {
 
     // Same text again; the store has not projected this one yet.
     await h.state.sendPromptTo("s1", "继续");
+    h.send({ type: "message.started", sessionId: "s1", messageId: "m4" });
     await vi.advanceTimersByTimeAsync(1500);
     expect(h.store.messagesBySession.s1?.at(-1)?.id).toMatch(/^local_/);
 

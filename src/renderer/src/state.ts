@@ -621,6 +621,11 @@ interface AppState {
    */
   turnJumpRequest: { nodeId: string; nonce: number } | null;
   /**
+   * Bumped whenever a draft composer opens (or an open one is re-requested):
+   * the canvas focuses the draft's textarea so typing starts immediately.
+   */
+  draftFocusRequest: { nodeId: string; nonce: number } | null;
+  /**
    * A right-click on a canvas card asking the sidebar to open its session
    * context menu at that screen point; consumed and cleared by side-bar.
    * `turnId` is the right-clicked turn card's id when it can be marked, so
@@ -761,6 +766,7 @@ const state = reactive<AppState>({
   focusRequest: null,
   fitRequest: null,
   turnJumpRequest: null,
+  draftFocusRequest: null,
   sessionMenuRequest: null,
   currentVersion: null,
   updateLatest: null,
@@ -1076,13 +1082,22 @@ export const paneTurn = computed<{ turn: Turn; index: number; total: number } | 
   const turns = selectedTurns.value;
   if (turns.length === 0) return null;
   if (state.selectedTurnId) {
-    const messageId = state.selectedTurnId.slice(state.selectedTurnId.indexOf(":") + 1);
-    const index = turns.findIndex((t) => t.messageId === messageId);
+    const prefix = `${state.selectedId}:`;
+    const messageId = state.selectedTurnId.startsWith(prefix)
+      ? state.selectedTurnId.slice(prefix.length)
+      : "";
+    const index = messageId ? turns.findIndex((t) => t.messageId === messageId) : -1;
     const turn = index >= 0 ? turns[index] : undefined;
     if (turn) return { turn, index, total: turns.length };
   }
   const last = turns[turns.length - 1];
   return last ? { turn: last, index: turns.length - 1, total: turns.length } : null;
+});
+
+/** True when the pane is following the session tip rather than reading history. */
+export const paneFollowsTip = computed(() => {
+  const current = paneTurn.value;
+  return current === null || current.index === current.total - 1;
 });
 
 /**
@@ -2035,7 +2050,25 @@ export async function switchDirectory(directory: string): Promise<void> {
   if (state.selectedDirectory === directory) return;
   state.selectedDirectory = directory;
   state.messagesError = null;
-  await selectSession(latestSessionId(directorySessions.value), { focus: true });
+  // An empty directory must blank the workbench, not keep chatting into the
+  // previous project's session: the next send reads selectedId, so a stale
+  // selection here mails the prompt to another project. The sidebar's per-
+  // directory ＋ is the way to start a conversation where none exists.
+  const first = latestSessionId(directorySessions.value);
+  state.selectedId = null;
+  state.selectedTurnId = null;
+  state.streamParts = [];
+  syncActiveTab();
+  if (first) {
+    await selectSession(first, { focus: true });
+  } else {
+    // The active tab's story lives elsewhere; this directory has nothing.
+    const tab = state.canvasTabs.find((t) => t.id === state.activeCanvasTabId);
+    if (tab?.rootId) {
+      forgetTabStory(tab.rootId);
+      tab.rootId = null;
+    }
+  }
   await ensureCanvasMessages();
 }
 
@@ -2301,7 +2334,8 @@ export async function activateCanvasTab(tabId: string): Promise<void> {
   persistTabs();
   state.canvasTabRestoreRequest = { tabId, nonce: Date.now() };
   if (tab.selectedId) {
-    await selectSession(tab.selectedId);
+    const restoreTurnId = tab.selectedTurnId;
+    await selectSession(tab.selectedId, { preserveTurnId: restoreTurnId });
     // selectSession stays silent when the session is gone (the prune only
     // catches up on refresh): a failed restore blanks the tab instead of
     // leaving it claiming a story the canvas isn't showing.
@@ -2449,7 +2483,7 @@ export function setActiveCanvasTabView(view: CanvasTabView): void {
 
 export async function selectSession(
   sessionId: string | null,
-  options: { focus?: boolean; markSeen?: boolean } = {},
+  options: { focus?: boolean; markSeen?: boolean; preserveTurnId?: string | null } = {},
 ): Promise<void> {
   if (!sessionId) return;
   const session = visibleSessions.value.find((item) => item.id === sessionId);
@@ -2475,12 +2509,41 @@ export async function selectSession(
   syncActiveTab();
   activeTabStoryDied = false;
   await ensureCanvasMessages(true);
+  // Tab restoration explicitly carries its reading position across the
+  // message reload. Keep ordinary selectSession calls as unconditional
+  // refreshes and reset them to the tip as before.
+  if (state.selectedId === sessionId && options.preserveTurnId) {
+    const prefix = `${sessionId}:`;
+    const messageId = options.preserveTurnId.startsWith(prefix)
+      ? options.preserveTurnId.slice(prefix.length)
+      : "";
+    if (
+      messageId &&
+      (state.messagesBySession[sessionId] ?? []).some((message) => message.id === messageId)
+    ) {
+      state.selectedTurnId = options.preserveTurnId;
+      syncActiveTab();
+    }
+  }
   // A session on screen counts as a viewed result, so the overview stops
   // calling it 新结果 — unless the read failed (nothing was actually shown).
   // The overview's own jump pins the revision it was showing instead.
   if (options.markSeen !== false && state.messagesError === null) {
     void markOverviewSeen(state.activeBackend, sessionId);
   }
+}
+
+/**
+ * Lock the pane onto one of the SELECTED session's turns without requiring a
+ * canvas node: the find bar's walk uses buildTurns (message rows), which
+ * covers inherited-prefix turns the canvas graph deliberately dedupes. The
+ * pane renders from message rows, so this is enough; the canvas simply keeps
+ * its current view.
+ */
+export function selectTurnByMessageId(messageId: string): void {
+  if (!state.selectedId) return;
+  state.selectedTurnId = `${state.selectedId}:${messageId}`;
+  syncActiveTab();
 }
 
 /**
@@ -2526,7 +2589,10 @@ export function requestSessionMenu(
  * message anchoring the range it falls in.
  */
 export async function jumpToMessage(sessionId: string, messageId: string): Promise<void> {
-  await selectSession(sessionId, { focus: true });
+  // Route through the tab preference: a hit opened from ANOTHER story's row
+  // must claim (or move to) its own tab, not overwrite whatever the active
+  // tab was showing — that hijack read as "the sidebar ate my canvas".
+  await openSession(sessionId, { focus: true });
   const messages = state.messagesBySession[sessionId] ?? [];
   const index = messages.findIndex((m) => m.id === messageId);
   const anchor =
@@ -2539,6 +2605,7 @@ export async function jumpToMessage(sessionId: string, messageId: string): Promi
   if (!anchor) return;
   const nodeId = `${sessionId}:${anchor}`;
   state.selectedTurnId = nodeId;
+  syncActiveTab();
   state.turnJumpRequest = { nodeId, nonce: Date.now() };
 }
 
@@ -2901,12 +2968,35 @@ function stopWatch(backend: BackendId, sessionId: string): void {
 }
 
 function beginLocalOverviewRun(backend: BackendId, sessionId: string): void {
-  // The next shared start event supplies the same run id to every window.
-  overviewRunIds.delete(streamKey(backend, sessionId));
+  const key = streamKey(backend, sessionId);
+  // Until the backend announces this run, an untagged idle may be the trailing
+  // end of the PREVIOUS run (error→idle, or a delayed stop). Do not let it
+  // settle/drain this new request; the completion watchdog can confirm a run
+  // that emits no start frame from persisted session messages instead.
+  localRunAwaitingStart.add(key);
+  overviewRunIds.set(key, `local:${++localRunSequence}`);
   setOverviewUnknown(backend, sessionId, true, "");
 }
 
 const pendingPolls = new Set<string>();
+const localRunAwaitingStart = new Set<string>();
+/** While interrupt() is in flight, an old run's ending must not drain ahead of its replacement. */
+const interruptingRuns = new Set<string>();
+let localRunSequence = 0;
+
+/**
+ * Sessions whose local prompt() has not been acknowledged yet — either the
+ * IPC call is still in flight or its first busy frame has not landed. While
+ * the flag is up, a settled/failed ending for that session is treated as a
+ * stale trailing event (codex error-then-idle, the idle twin) and must not
+ * settle the run or drain the next queued prompt into an unacknowledged
+ * backend. Cleared by message.started, by any settle that passes the guards,
+ * by a failed prompt, or by a grace timeout.
+ */
+const pendingPromptAck = new Set<string>();
+
+/** How long an unacknowledged prompt may keep blocking settle events. */
+const PROMPT_ACK_GRACE_MS = 10_000;
 
 async function pollForCompletion(key: string): Promise<void> {
   if (pendingPolls.has(key)) return;
@@ -3088,6 +3178,33 @@ function settleRun(
   // An explicit idle can confirm a run that the watchdog already moved to
   // unknown. It still cannot create a result for a session with no run evidence.
   const observed = isRunning(backend, sessionId) || (reason === "settled" && matchingUnknown);
+  // ── stale-ending guards ────────────────────────────────────────────
+  // A run may only settle once, and only its own events may settle it. Two
+  // event shapes break that invariant: a settled/failed run trailed by a
+  // second ending (codex emits error-then-idle on turn/completed; claude
+  // emits server.error-then-idle on a failed result), and a delayed
+  // interrupt's own idle arriving after the replacement prompt claimed the
+  // session. Without guards, the trailing event settles the NEW run and
+  // drains the next queued prompt while the first drained send is still
+  // unacknowledged — two concurrent turns for one session.
+  // (1) Ack window: a local send claimed the session and its prompt() has
+  //     not resolved nor seen message.started — no event can belong to it yet.
+  const ackKey = streamKey(backend, sessionId);
+  if (reason !== "aborted" && pendingPromptAck.has(ackKey)) return;
+  // (2) Run identity: the event names a run other than the one now claimed.
+  if (
+    reason !== "aborted" &&
+    observedRunId !== undefined &&
+    overviewRunIds.has(ackKey) &&
+    observedRunId !== overviewRunIds.get(ackKey)
+  ) {
+    return;
+  }
+  // (3) No evidence at all: an ending for a run this window never watched
+  //     must not clear state or drain the queue (a queued prompt implies a
+  //     watched run, whose first ending already drained it).
+  if (!observed && reason !== "aborted" && !matchingUnknown) return;
+  localRunAwaitingStart.delete(ackKey);
   stopWatch(backend, sessionId);
   streamBuffers.delete(streamKey(backend, sessionId));
   setStreamTail(backend, sessionId, null);
@@ -3121,7 +3238,10 @@ function settleRun(
   // "aborted" (a prompt the backend refused) leave the queue alone, so a
   // prompt is never fired into a backend whose state we cannot vouch for —
   // the next genuine idle or the user's own send picks it up instead.
-  if (reason === "settled" || reason === "failed") {
+  if (
+    (reason === "settled" || reason === "failed") &&
+    !interruptingRuns.has(streamKey(backend, sessionId))
+  ) {
     drainQueuedPrompt(backend, sessionId);
   }
 }
@@ -3352,7 +3472,17 @@ function handleEvent(
     }
     case "message.started": {
       const key = streamKey(backend, event.sessionId);
-      if (!isRunning(backend, event.sessionId) || !overviewRunIds.has(key)) {
+      // The backend acknowledged this session's newest prompt: stale endings
+      // for the PREVIOUS run may settle again (they can no longer be confused
+      // with the new run's own ending — the new run is running now).
+      pendingPromptAck.delete(key);
+      localRunAwaitingStart.delete(key);
+      const currentRunId = overviewRunIds.get(key);
+      if (
+        !isRunning(backend, event.sessionId) ||
+        !currentRunId ||
+        currentRunId.startsWith("local:")
+      ) {
         const runId =
           sharedRunId ??
           eventId ??
@@ -3375,31 +3505,23 @@ function handleEvent(
     }
     case "message.delta": {
       if (rowCompleted(event.sessionId, event.messageId)) break;
+      const key = streamKey(backend, event.sessionId);
+      localRunAwaitingStart.delete(key);
       // A delta is proof the run is alive. It re-lights a session whose busy
       // frame never arrived (or that a silent stretch let the watchdog settle)
       // and resets the watchdog so streaming runs cannot time out mid-flight.
       if (!isRunning(backend, event.sessionId)) {
         const runId = sharedRunId ?? eventId ?? `${backend}:${event.sessionId}:${event.messageId}`;
-        overviewRunIds.set(streamKey(backend, event.sessionId), runId);
-        setOverviewUnknown(
-          backend,
-          event.sessionId,
-          true,
-          overviewRunIds.get(streamKey(backend, event.sessionId)),
-        );
+        overviewRunIds.set(key, runId);
+        setOverviewUnknown(backend, event.sessionId, true, overviewRunIds.get(key));
         messageLoads.invalidate(backend, event.sessionId);
         setRunning(backend, event.sessionId, true);
-      } else if (!overviewRunIds.has(streamKey(backend, event.sessionId))) {
+      } else if (!overviewRunIds.has(key) || overviewRunIds.get(key)?.startsWith("local:")) {
         overviewRunIds.set(
-          streamKey(backend, event.sessionId),
+          key,
           sharedRunId ?? eventId ?? `${backend}:${event.sessionId}:${event.messageId}`,
         );
-        setOverviewUnknown(
-          backend,
-          event.sessionId,
-          true,
-          overviewRunIds.get(streamKey(backend, event.sessionId)),
-        );
+        setOverviewUnknown(backend, event.sessionId, true, overviewRunIds.get(key));
       }
       const watch = completionWatches.get(streamKey(backend, event.sessionId));
       if (watch) watch.ticks = 0;
@@ -3434,6 +3556,12 @@ function handleEvent(
       break;
     }
     case "session.idle": {
+      const key = streamKey(backend, event.sessionId);
+      // A local prompt has been sent but its own start/delta has not arrived.
+      // This idle is ambiguous and may be the just-ended run's late tail; do
+      // not let it release the next queued prompt. The poll backstop settles
+      // the new run if this backend emits no start frame.
+      if (localRunAwaitingStart.has(key)) break;
       const runId = sharedRunId ?? overviewRunIds.get(streamKey(backend, event.sessionId));
       // An explicit idle also resolves an unfinished run this window never
       // observed — a marker restored after a restart, or a run another window
@@ -3511,9 +3639,15 @@ function handleEvent(
       // "running" for its whole timeout. Settle the named session up front;
       // connection-level errors carry no sessionId and only toast.
       if (event.sessionId) {
-        const runId =
-          sharedRunId ?? overviewRunIds.get(streamKey(backend, event.sessionId)) ?? eventId;
-        if (runId) overviewRunIds.set(streamKey(backend, event.sessionId), runId);
+        const key = streamKey(backend, event.sessionId);
+        // Before this prompt's start/delta arrives, a session-scoped error can
+        // still be the previous run's trailing failure (notably error→idle).
+        // Keep the new run/watch intact; prompt() rejection or the completion
+        // watchdog will settle a real failure without letting this tail drain
+        // another queued prompt.
+        if (localRunAwaitingStart.has(key)) break;
+        const runId = sharedRunId ?? overviewRunIds.get(key) ?? eventId;
+        if (runId) overviewRunIds.set(key, runId);
         stopWatch(backend, event.sessionId);
         // An explicit server-side error is a failed run, not an unobserved one:
         // it mints a 失败 result the later idle frame cannot overwrite.
@@ -4872,6 +5006,10 @@ function stashDraft(draft: DraftState): void {
   }
 }
 
+function hasDraftContent(draft: DraftState): boolean {
+  return draft.text.trim() !== "" || draft.attachments.length > 0;
+}
+
 /** Drop a parked draft once its text is gone for good (sent, closed, deleted). */
 function unstashDraft(sessionId: string, atMessageId: string | null): void {
   delete state.stashedDrafts[draftKeyOf(sessionId, atMessageId)];
@@ -4898,13 +5036,20 @@ export function openDraft(node: TurnNode): void {
   const atMessageId = isSessionTip(node) ? null : node.messageId;
   const key = draftKeyOf(node.sessionId, atMessageId);
   const current = state.draft;
-  // Park the outgoing target's unsent text instead of dropping it: this is
-  // what lets the user walk between targets without losing a half-written
-  // prompt. An empty draft is nothing to keep.
+  // Same target, draft already open: keep its contents and move its canvas
+  // anchor if the graph rebuilt the node (a double-click on ＋ must not wipe
+  // text, and an older parked copy must not replace the live one).
+  if (current !== null && draftKeyOf(current.sessionId, current.atMessageId) === key) {
+    current.nodeId = node.id;
+    state.draftFocusRequest = { nodeId: node.id, nonce: Date.now() };
+    return;
+  }
+  // Park the outgoing target's unsent text or attachments instead of dropping
+  // them: this is what lets the user walk between targets without losing work.
   if (
     current !== null &&
     draftKeyOf(current.sessionId, current.atMessageId) !== key &&
-    current.text.trim() !== ""
+    hasDraftContent(current)
   ) {
     stashDraft(current);
   }
@@ -4914,6 +5059,7 @@ export function openDraft(node: TurnNode): void {
     // come back; only the canvas anchor is refreshed to today's node.
     delete state.stashedDrafts[key];
     openDraftAt({ ...stashed, nodeId: node.id });
+    state.draftFocusRequest = { nodeId: node.id, nonce: Date.now() };
     return;
   }
   openDraftAt({
@@ -4928,6 +5074,7 @@ export function openDraft(node: TurnNode): void {
     model: node.kind === "turn" ? node.model : state.lastModel,
     attachments: [],
   });
+  state.draftFocusRequest = { nodeId: node.id, nonce: Date.now() };
 }
 
 /**
@@ -4943,16 +5090,18 @@ export function retryTurn(turn: Turn): void {
   const turns = buildTurns(turn.sessionId, messages);
   const last = turns[turns.length - 1];
   const nodeId = `${turn.sessionId}:${turn.messageId}`;
+  const atMessageId = last != null && last.messageId === turn.messageId ? null : turn.messageId;
+  if (!prepareRetryDraft(turn.sessionId, atMessageId)) return;
   openDraftAt({
     nodeId,
     sessionId: turn.sessionId,
-    atMessageId: last != null && last.messageId === turn.messageId ? null : turn.messageId,
+    atMessageId,
     contextMode: "inherit",
     text,
     model: turn.model,
     attachments: [],
   });
-  void restoreDraftAttachments(nodeId, turn.sessionId, turn.messageId);
+  void restoreDraftAttachments(state.activeBackend, state.draft, turn.sessionId, turn.messageId);
 }
 
 /** Canvas entry for the same move, from a card node. */
@@ -4962,16 +5111,46 @@ export function retryNode(node: TurnNode): void {
     (state.messagesBySession[node.sessionId] ?? []).find((m) => m.id === node.messageId)?.text ??
     "";
   if (!text.trim()) return;
+  const atMessageId = isSessionTip(node) ? null : node.messageId;
+  if (!prepareRetryDraft(node.sessionId, atMessageId)) return;
   openDraftAt({
     nodeId: node.id,
     sessionId: node.sessionId,
-    atMessageId: isSessionTip(node) ? null : node.messageId,
+    atMessageId,
     contextMode: "inherit",
     text,
     model: node.model,
     attachments: [],
   });
-  void restoreDraftAttachments(node.id, node.sessionId, node.messageId);
+  // The retry button lives on a card that may sit off-screen (or on another
+  // branch than the view centers on): bring both the anchor and the fresh
+  // draft into view, then hand the textarea focus, or the composer seems to
+  // have eaten the click.
+  state.turnJumpRequest = { nodeId: node.id, nonce: Date.now() };
+  state.draftFocusRequest = { nodeId: node.id, nonce: Date.now() };
+  void restoreDraftAttachments(state.activeBackend, state.draft, node.sessionId, node.messageId);
+}
+
+/** Keep an existing target draft rather than replacing text the user owns. */
+function prepareRetryDraft(sessionId: string, atMessageId: string | null): boolean {
+  if (state.draftSending) {
+    state.actionError = t("files.draftSending");
+    return false;
+  }
+  const current = state.draft;
+  if (
+    current &&
+    hasDraftContent(current) &&
+    draftKeyOf(current.sessionId, current.atMessageId) === draftKeyOf(sessionId, atMessageId)
+  ) {
+    state.draftFocusRequest = { nodeId: current.nodeId, nonce: Date.now() };
+    return false;
+  }
+  if (current && hasDraftContent(current)) stashDraft(current);
+  // The existing active draft is parked before the retry replaces it. A stashed
+  // draft for the retry target is deliberately left untouched; after the retry
+  // is sent it can still be reopened instead of being erased as a duplicate.
+  return true;
 }
 
 /**
@@ -4982,20 +5161,25 @@ export function retryNode(node: TurnNode): void {
  * Backends that don't keep file bytes (codex) answer [] — text-only prefill.
  */
 async function restoreDraftAttachments(
-  nodeId: string,
+  backend: BackendId,
+  expectedDraft: DraftState | null,
   sessionId: string,
   messageId: string,
 ): Promise<void> {
+  if (!expectedDraft) return;
   try {
-    const attachments = await window.awefork.messageAttachments(
-      state.activeBackend,
-      sessionId,
-      messageId,
-    );
+    const attachments = await window.awefork.messageAttachments(backend, sessionId, messageId);
     if (attachments.length === 0) return;
-    const draft = state.draft;
-    if (draft?.nodeId !== nodeId) return;
-    draft.attachments = attachments.map(draftFromPrompt);
+    if (
+      state.activeBackend !== backend ||
+      state.draft !== expectedDraft ||
+      expectedDraft.nodeId !== `${sessionId}:${messageId}` ||
+      expectedDraft.sessionId !== sessionId ||
+      expectedDraft.attachments.length > 0
+    ) {
+      return;
+    }
+    expectedDraft.attachments = attachments.map(draftFromPrompt);
   } catch {
     // Server hiccups shouldn't block the retry; the composer just starts empty.
   }
@@ -5054,6 +5238,18 @@ export function dismissDraft(): void {
   // A closed draft's parked copy must not resurrect on the next visit to
   // the same target — closing is an explicit discard.
   if (state.draft) unstashDraft(state.draft.sessionId, state.draft.atMessageId);
+  state.draft = null;
+}
+
+/**
+ * Esc-style collapse: park the draft (text, model, attachments) under its
+ * target and close the composer. Reopening the same node restores it —
+ * the hint says 收起, and 收起 must not delete.
+ */
+export function hideDraft(): void {
+  const draft = state.draft;
+  if (!draft) return;
+  if (hasDraftContent(draft)) stashDraft(draft);
   state.draft = null;
 }
 
@@ -5696,7 +5892,20 @@ export async function sendDraft(): Promise<void> {
   const generation = workspaceGeneration;
   // True once a backend switch reset the workspace under this send.
   const stale = () => generation !== workspaceGeneration;
-  const text = draft.text.trim();
+  // Freeze the exact send snapshot before any await. `draft` is reactive; the
+  // user can keep typing while a fork/tag prompt is in flight, and comparing
+  // the live proxy with a snapshot made later would miss those edits.
+  const sentDraft: PersistedDraft = {
+    sessionId: draft.sessionId,
+    atMessageId: draft.atMessageId,
+    contextMode: draft.contextMode,
+    text: draft.text,
+    model: plainModel(draft.model),
+    attachments: draft.attachments.map((attachment) => ({ ...attachment })),
+  };
+  const text = sentDraft.text.trim();
+  const model = sentDraft.model;
+  const attachments = toPromptAttachments(sentDraft.attachments);
   state.actionError = null;
   state.draftSending = true;
   let targetId: string | null = null;
@@ -5705,18 +5914,21 @@ export async function sendDraft(): Promise<void> {
     // switch, so dropping the send here hands it back on the next visit
     // instead of firing an invisible run and writing over the new backend.
     if (stale()) return;
-    const model = plainModel(draft.model);
-    const sentAt = Date.now();
-    if (draft.atMessageId) {
+    if (sentDraft.atMessageId) {
       // Rule B ask first: a mid-turn fork must know whether to carry the
       // parent's tags before it creates the branch. Dismissing the dialog
       // cancels the send — the draft stays open for another try.
-      const decision = await askForkTags(draft.sessionId);
+      const decision = await askForkTags(sentDraft.sessionId);
       if (decision.canceled) return;
-      const inheritTags = decision.inherit ? [...tagsOf(draft.sessionId)] : [];
-      const forked = await window.awefork.fork(backend, draft.sessionId, draft.atMessageId, {
-        context: draft.contextMode === "none" ? "none" : "inherit",
-      });
+      const inheritTags = decision.inherit ? [...tagsOf(sentDraft.sessionId)] : [];
+      const forked = await window.awefork.fork(
+        backend,
+        sentDraft.sessionId,
+        sentDraft.atMessageId,
+        {
+          context: sentDraft.contextMode === "none" ? "none" : "inherit",
+        },
+      );
       // Inherited tags land even if the user switched backends mid-flight:
       // the fork is real, and it belongs to `backend`.
       await inheritTagsOnFork(backend, forked.id, inheritTags);
@@ -5728,36 +5940,40 @@ export async function sendDraft(): Promise<void> {
       await selectSession(forked.id);
       targetId = forked.id;
     } else {
-      await selectSession(draft.sessionId);
-      targetId = draft.sessionId;
+      await selectSession(sentDraft.sessionId);
+      targetId = sentDraft.sessionId;
     }
     if (stale()) return;
-    // Mark the target running before the request goes out, like sendPrompt
-    // does — continuing and forking must share the same waiting UI, and the
-    // canvas card and delete guard must not wait on the first SSE busy frame.
-    beginLocalOverviewRun(backend, targetId);
-    setRunning(backend, targetId, true);
-    // Surface the prompt as the target's newest own turn right away; the
-    // idle refresh swaps it for the server's row.
-    const attachments = toPromptAttachments(draft.attachments);
-    appendLocalMessage(targetId, text, model, attachments, backend);
-    await window.awefork.prompt(backend, targetId, text, model, attachments);
-    // The run is real (it streams through the parked runtime): record it as a
-    // journal lock. One entry covers both the continue and fork branches.
-    trackEvent({
-      backend,
-      kind: "sendPrompt",
-      label: t("state.sendPromptLabel", { text: truncate(text) }),
-    });
-    watchCompletion(backend, targetId, sentAt);
+    // Use the same send gate as the pane. Continuing from the canvas while
+    // this session is already running must enter the queue, not bypass it and
+    // start a concurrent turn. A queue refusal leaves this exact draft intact.
+    const result = await sendPromptToBackend(backend, targetId, text, model, attachments);
+    if (result.error !== null) {
+      state.actionError = result.error;
+      return;
+    }
     if (!stale()) {
-      state.draft = null;
-      // A parked copy of the just-sent target would resurrect sent text on
-      // the next visit — the send is the draft's end, parked or not.
-      unstashDraft(targetId, draft.atMessageId);
-      // The sent draft must leave the sidecar now, not on the next debounce
-      // — a crash inside that window would resurrect it as unsent.
-      void flushComposer(backend);
+      // Only spend the draft if the user has not typed into it while this
+      // round was in flight — a mid-flight edit is a NEW draft, not the sent
+      // one (the parallel-round path already guards this way).
+      const currentDraft = plainPersistedDraft();
+      if (currentDraft !== null && JSON.stringify(currentDraft) === JSON.stringify(sentDraft)) {
+        state.draft = null;
+        // Drop only a parked copy of this exact snapshot. A different draft
+        // parked under the same target key is separate user work and survives.
+        unstashDraftIfMatch(sentDraft.sessionId, sentDraft.atMessageId, sentDraft);
+        // The sent draft must leave the sidecar now, not on the next debounce
+        // — a crash inside that window would resurrect it as unsent.
+        void flushComposer(backend);
+      } else if (currentDraft === null) {
+        // The draft was closed while the round was in flight; nothing to keep.
+        void clearComposerDraft(backend, sentDraft).catch(() => {});
+      } else {
+        // A different (or edited) draft is live: leave it alone. A parked copy
+        // of the sent text is dropped so it cannot resurrect, matching the
+        // compare path's snapshot handling.
+        unstashDraftIfMatch(sentDraft.sessionId, sentDraft.atMessageId, sentDraft);
+      }
     } else {
       // The switch landed after the prompt went out: the run is real (it
       // streams through the parked runtime), so the outgoing backend's
@@ -5850,6 +6066,8 @@ interface QueuedPrompt {
   text: string;
   model: ModelChoice | null;
   attachments: PromptAttachment[];
+  /** Set when the backend refused this prompt on drain; the queue keeps it. */
+  failed?: string;
 }
 
 /** How many prompts one session may queue before the send is refused. */
@@ -5886,7 +6104,20 @@ function drainQueuedPrompt(backend: BackendId, sessionId: string): void {
   }
   // sendNow, not sendPromptToBackend: this prompt was already admitted to the
   // queue, and re-entering the queue check would loop forever.
-  void sendNow(backend, sessionId, next.text, next.model, next.attachments);
+  void sendNow(backend, sessionId, next.text, next.model, next.attachments).then((result) => {
+    // The backend refused this prompt outright (no run started). Re-queue it
+    // at the FRONT marked failed — the user can clear or retry it — instead
+    // of silently dropping it. The rest of the queue waits: firing the next
+    // prompt into a backend that just refused the previous one is a guess.
+    if (result.error !== null) {
+      const current = state.queuedPrompts[key] ?? [];
+      state.queuedPrompts = {
+        ...state.queuedPrompts,
+        [key]: [{ ...next, failed: result.error }, ...current],
+      };
+      if (backend === state.activeBackend) state.actionError = result.error;
+    }
+  });
 }
 
 /** Drop a session's whole queue (delete, abort-and-clear, backend reset). */
@@ -5912,6 +6143,9 @@ async function sendNow(
   attachments: PromptAttachment[],
 ): Promise<PromptSendResult> {
   if (!text.trim()) return { sessionId, error: null };
+  const ackKey = streamKey(backend, sessionId);
+  pendingPromptAck.add(ackKey);
+  const ackTimer = setTimeout(() => pendingPromptAck.delete(ackKey), PROMPT_ACK_GRACE_MS);
   beginLocalOverviewRun(backend, sessionId);
   setRunning(backend, sessionId, true);
   const sentAt = Date.now();
@@ -5940,6 +6174,9 @@ async function sendNow(
   } catch (error) {
     settleRun(backend, sessionId, "aborted");
     return { sessionId, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    clearTimeout(ackTimer);
+    pendingPromptAck.delete(ackKey);
   }
 }
 
@@ -6878,8 +7115,8 @@ export function setDigestDialogOpen(open: boolean): void {
 export async function sendPanePrompt(
   text: string,
   attachments: PromptAttachment[] = [],
-): Promise<void> {
-  if (!state.selectedId || !text.trim()) return;
+): Promise<boolean> {
+  if (!state.selectedId || !text.trim()) return false;
   // Read before unlocking the pane: the model the composer shows is the one
   // that goes out, even when the pane was locked on an earlier turn.
   const sessionId = state.selectedId;
@@ -6887,29 +7124,37 @@ export async function sendPanePrompt(
   state.selectedTurnId = null;
   const result = await sendPromptTo(sessionId, text, model, attachments);
   state.actionError = result.error;
+  // false = the prompt never went out and was never admitted to the queue
+  // (a refused send: full queue, backend gone). The composer's text and
+  // attachments are the only copy of that draft — the caller keeps them.
+  return result.error === null;
 }
 
 /** The pane's "stop this turn and send instead" — see interruptAndSend. */
 export async function interruptPanePrompt(
   text: string,
   attachments: PromptAttachment[] = [],
-): Promise<void> {
-  if (!state.selectedId || !text.trim()) return;
+): Promise<boolean> {
+  if (!state.selectedId || !text.trim()) return false;
   const model = paneComposerModel.value;
   state.selectedTurnId = null;
   await interruptAndSend(text, model, attachments);
+  // interruptAndSend leaves actionError null on success; any refusal (abort
+  // refused, send refused) leaves the draft with the composer.
+  return state.actionError === null;
 }
 
 export async function sendPrompt(
   text: string,
   model: ModelChoice | null = null,
   attachments: PromptAttachment[] = [],
-): Promise<void> {
+): Promise<boolean> {
   const sessionId = state.selectedId;
-  if (!sessionId || !text.trim()) return;
+  if (!sessionId || !text.trim()) return false;
   state.actionError = null;
   const result = await sendPromptTo(sessionId, text, model, attachments);
   state.actionError = result.error;
+  return result.error === null;
 }
 
 /** Remember the model the pane composer should use for this session's next run. */
@@ -6961,8 +7206,7 @@ export function requestCanvasFit(): void {
   state.fitRequest = Date.now();
 }
 
-export async function abortRunFor(sessionId: string): Promise<string | null> {
-  const backend = state.activeBackend;
+export async function abortRunFor(backend: BackendId, sessionId: string): Promise<string | null> {
   try {
     await window.awefork.abort(backend, sessionId);
   } catch (error) {
@@ -6980,7 +7224,7 @@ export async function abortRunFor(sessionId: string): Promise<string | null> {
 export async function abortRun(): Promise<void> {
   const sessionId = state.selectedId;
   if (!sessionId) return;
-  state.actionError = await abortRunFor(sessionId);
+  state.actionError = await abortRunFor(state.activeBackend, sessionId);
 }
 
 /**
@@ -7000,24 +7244,30 @@ export async function interruptAndSend(
 ): Promise<void> {
   const sessionId = state.selectedId;
   if (!sessionId || !text.trim()) return;
+  // Freeze the whole target before the first await: a backend switch (or a
+  // directory change) while the abort is in flight must not re-route this
+  // prompt — the abort targets the run the user saw, and the send belongs to
+  // the same session the user was looking at when they clicked.
+  const backend = state.activeBackend;
   state.actionError = null;
-  if (isRunningObserved(state.activeBackend, sessionId)) {
-    const failure = await abortRunFor(sessionId);
+  if (isRunningObserved(backend, sessionId)) {
+    const key = streamKey(backend, sessionId);
+    interruptingRuns.add(key);
+    let failure: string | null;
+    try {
+      failure = await abortRunFor(backend, sessionId);
+    } finally {
+      interruptingRuns.delete(key);
+    }
     if (failure) {
       state.actionError = failure;
       return;
     }
     // The run is gone server-side; settle it locally as aborted so the
     // outgoing turn's idle cannot mint a result for a run the user replaced.
-    settleRun(state.activeBackend, sessionId, "aborted");
+    settleRun(backend, sessionId, "aborted");
   }
-  const result = await sendPromptToBackend(
-    state.activeBackend,
-    sessionId,
-    text,
-    model,
-    attachments,
-  );
+  const result = await sendPromptToBackend(backend, sessionId, text, model, attachments);
   state.actionError = result.error;
 }
 

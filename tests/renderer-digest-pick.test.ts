@@ -348,6 +348,7 @@ describe("canvas digest picks", () => {
     const summaryId = group?.summarySessionId ?? "";
     expect(summaryId).not.toBe("");
     expect(group?.sources.map((source) => source.title)).toEqual(["故事甲", "故事乙"]);
+    h.emit({ type: "message.started", sessionId: summaryId, messageId: `ans-${summaryId}` });
     h.append(summaryId, row(`ans-${summaryId}`, "assistant", "画布点选总结完成"));
     h.emit({ type: "session.idle", sessionId: summaryId });
     await vi.advanceTimersByTimeAsync(2_000);

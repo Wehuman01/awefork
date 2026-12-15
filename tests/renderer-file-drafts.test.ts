@@ -6,6 +6,7 @@ import type {
   ChatMessage,
   ModelChoice,
   PersistedComposer,
+  PromptAttachment,
   SessionSummary,
 } from "../src/shared/types";
 import { createDiagnosticsMock } from "./helpers/diagnostics-mock";
@@ -195,6 +196,16 @@ describe("draft identity", () => {
     h.state.openDraft(MID);
     expect(h.store.draft?.text).toBe("");
   });
+
+  it("keeps the live draft when the same target is reopened at a rebuilt node", async () => {
+    const h = await bootState();
+    h.state.openDraft(TIP);
+    h.state.setDraftText("正在编辑");
+    h.state.openDraft({ ...TIP, id: "s1::stub", kind: "stub", messageId: null } as TurnNode);
+
+    expect(h.store.draft?.text).toBe("正在编辑");
+    expect(h.store.draft?.nodeId).toBe("s1::stub");
+  });
 });
 
 describe("parking drafts when the target changes", () => {
@@ -225,6 +236,25 @@ describe("parking drafts when the target changes", () => {
     h.state.openDraft(TIP);
     expect(h.store.draft?.text).toBe("带附件的话");
     expect(h.store.draft?.attachments.map((a) => a.name)).toEqual(["a.md"]);
+  });
+
+  it("parks and collapses drafts that contain attachments but no text", async () => {
+    const h = await bootState();
+    const attachment = {
+      id: "att_only",
+      name: "context.txt",
+      mime: "text/plain",
+      dataUrl: "data:text/plain;base64,Y29udGV4dA==",
+    };
+    h.state.openDraft(TIP);
+    h.state.setDraftAttachments([attachment]);
+    h.state.openDraft(MID);
+    h.state.openDraft(TIP);
+    expect(h.store.draft?.attachments).toEqual([attachment]);
+
+    h.state.hideDraft();
+    h.state.openDraft(TIP);
+    expect(h.store.draft?.attachments).toEqual([attachment]);
   });
 
   it("does not park an empty draft", async () => {
@@ -268,6 +298,69 @@ describe("parking drafts when the target changes", () => {
     expect(Object.keys(h.store.stashedDrafts).length).toBe(11);
     expect(h.store.stashedDrafts["s1:u2"]).toBeUndefined();
     expect(h.store.draft?.text).toBe("草稿 5");
+  });
+});
+
+describe("retry drafts", () => {
+  async function readyForRetry() {
+    const h = await bootState();
+    await h.state.selectSession("s1");
+    return h;
+  }
+
+  it("parks an unrelated canvas draft instead of replacing it with the retry", async () => {
+    const h = await readyForRetry();
+    h.state.openDraft(MID);
+    h.state.setDraftText("我还没发的另一条");
+
+    h.state.retryNode(TIP);
+    expect(h.store.draft?.text).toBe("问题");
+
+    h.state.openDraft(MID);
+    expect(h.store.draft?.text).toBe("我还没发的另一条");
+  });
+
+  it("keeps an already-edited draft when retrying its same target", async () => {
+    const h = await readyForRetry();
+    h.state.openDraft(TIP);
+    h.state.setDraftText("我正在调整的草稿");
+
+    h.state.retryNode(TIP);
+
+    expect(h.store.draft?.text).toBe("我正在调整的草稿");
+  });
+
+  it("does not let late attachment recovery replace user-added attachments", async () => {
+    const h = await readyForRetry();
+    let resolve!: (attachments: PromptAttachment[]) => void;
+    h.api.messageAttachments = vi.fn(
+      () =>
+        new Promise((yes) => {
+          resolve = yes;
+        }),
+    );
+    h.state.retryNode(TIP);
+    h.state.setDraftText("改过的重试内容");
+    const userAttachment = {
+      id: "user-att",
+      name: "new.txt",
+      mime: "text/plain",
+      dataUrl: "data:text/plain;base64,bmV3",
+    };
+    h.state.setDraftAttachments([userAttachment]);
+
+    resolve([
+      {
+        filename: "old.txt",
+        mime: "text/plain",
+        dataUrl: "data:text/plain;base64,b2xk",
+      },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(h.store.draft?.text).toBe("改过的重试内容");
+    expect(h.store.draft?.attachments).toEqual([userAttachment]);
   });
 });
 

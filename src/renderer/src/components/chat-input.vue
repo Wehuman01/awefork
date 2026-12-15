@@ -186,7 +186,7 @@
         v-if="!running"
         type="submit"
         class="send"
-        :disabled="!text.trim() || busy || (parallelMode && parallelModels.length < 2)"
+        :disabled="!text.trim() || busy || attachmentsReading || (parallelMode && parallelModels.length < 2)"
         :title="parallelMode && parallelModels.length < 2 ? t('input.parallelNeedTwo') : undefined"
         >{{ parallelMode ? t("input.parallelSend", { n: parallelModels.length }) : t("input.send") }}</button>
       <!--
@@ -199,13 +199,13 @@
         <button
           type="submit"
           class="send queue"
-          :disabled="!text.trim() || (parallelMode && parallelModels.length < 2)"
+          :disabled="!text.trim() || attachmentsReading || (parallelMode && parallelModels.length < 2)"
           :title="t('input.queueTitle')"
           >{{ queuedCount > 0 ? t("input.queueMore", { n: queuedCount }) : t("input.queue") }}</button>
         <button
           type="button"
           class="interrupt"
-          :disabled="!text.trim() || (parallelMode && parallelModels.length < 2)"
+          :disabled="!text.trim() || attachmentsReading || (parallelMode && parallelModels.length < 2)"
           :title="t('input.interruptTitle')"
           @click="interrupt"
         >{{ t("input.interrupt") }}</button>
@@ -221,7 +221,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
 import { ATTACHMENT_ACCEPT } from "../../../shared/attachment-kinds";
 import type { BackendId } from "../../../shared/backend";
 import type {
@@ -231,7 +231,7 @@ import type {
   PromptAttachment,
 } from "../../../shared/types";
 import { openLocalAttachmentPreview } from "../attachment-preview";
-import { type DraftAttachment, readAttachments, toPromptAttachments } from "../attachments";
+import { type DraftAttachment, readAttachmentsBound, toPromptAttachments } from "../attachments";
 import type { ContextUsage } from "../context-usage";
 import { type ArrivingItem, splitArrivingItems } from "../drop-split";
 import { formatTokenCount } from "../format";
@@ -254,6 +254,10 @@ import VariantPicker from "./variant-picker.vue";
 const props = withDefaults(
   defineProps<{
     running: boolean;
+    /** Return false when refused so this composer can retain its draft. */
+    send: (text: string, attachments: PromptAttachment[]) => Promise<boolean>;
+    /** Return false when abort/send is refused so the draft remains editable. */
+    interrupt: (text: string, attachments: PromptAttachment[]) => Promise<boolean>;
     /** Prompts already waiting behind the running turn (drives the button's count). */
     queuedCount?: number;
     parallelSending?: boolean;
@@ -278,6 +282,8 @@ const props = withDefaults(
     context?: ContextUsage | null;
     /** Backend capability gate: show the meter's compress button only where summarize exists. */
     canCompress?: boolean;
+    /** The session this composer targets; null = the context has no session. */
+    sessionId?: string | null;
   }>(),
   {
     allowAttachments: true,
@@ -288,12 +294,10 @@ const props = withDefaults(
     canCompress: false,
     parallelSending: false,
     queuedCount: 0,
+    sessionId: null,
   },
 );
 const emit = defineEmits<{
-  send: [text: string, attachments: PromptAttachment[]];
-  /** Replace the running turn with this prompt instead of queueing behind it. */
-  interrupt: [text: string, attachments: PromptAttachment[]];
   abort: [];
   "set-model": [model: ModelChoice | null];
   "toggle-favorite": [model: ModelChoice];
@@ -304,6 +308,7 @@ const text = ref("");
 const textareaEl = ref<HTMLTextAreaElement | null>(null);
 const fileInputEl = ref<HTMLInputElement | null>(null);
 const attachments = ref<DraftAttachment[]>([]);
+const pendingAttachmentReads = ref<Record<string, number>>({});
 const dragOver = ref(false);
 const notice = ref("");
 const previewing = ref(false);
@@ -315,6 +320,69 @@ const summaryModel = ref<ModelChoice | null>(null);
 const editingTarget = ref<number | null>(null);
 const summaryLength = ref<ParallelSummaryLength>("brief");
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Right-pane drafts belong to a backend/session, not to the mounted input. */
+const paneDrafts = new Map<
+  string,
+  { text: string; attachments: DraftAttachment[]; previewing: boolean }
+>();
+const PANE_DRAFT_CAP = 32;
+function composerKey(backend: BackendId, sessionId: string | null): string | null {
+  return sessionId ? `${backend}:${sessionId}` : null;
+}
+function attachmentTargetKey(backend: BackendId, sessionId: string | null): string {
+  return `${backend}:${sessionId ?? ""}`;
+}
+const activeAttachmentTargetKey = computed(() =>
+  attachmentTargetKey(props.backend, props.sessionId),
+);
+const attachmentsReading = computed(
+  () => (pendingAttachmentReads.value[activeAttachmentTargetKey.value] ?? 0) > 0,
+);
+function changePendingAttachmentReads(key: string, delta: number): void {
+  const count = (pendingAttachmentReads.value[key] ?? 0) + delta;
+  const next = { ...pendingAttachmentReads.value };
+  if (count > 0) next[key] = count;
+  else delete next[key];
+  pendingAttachmentReads.value = next;
+}
+let activeComposerKey = composerKey(props.backend, props.sessionId);
+function savePaneDraft(key: string | null): void {
+  if (!key) return;
+  if (text.value === "" && attachments.value.length === 0 && !previewing.value) {
+    paneDrafts.delete(key);
+    return;
+  }
+  paneDrafts.delete(key);
+  paneDrafts.set(key, {
+    text: text.value,
+    attachments: attachments.value.map((attachment) => ({ ...attachment })),
+    previewing: previewing.value,
+  });
+  while (paneDrafts.size > PANE_DRAFT_CAP) {
+    const oldest = paneDrafts.keys().next().value;
+    if (oldest === undefined) break;
+    paneDrafts.delete(oldest);
+  }
+}
+function restorePaneDraft(key: string | null): void {
+  const parked = key ? paneDrafts.get(key) : undefined;
+  text.value = parked?.text ?? "";
+  attachments.value = parked?.attachments.map((attachment) => ({ ...attachment })) ?? [];
+  previewing.value = parked?.previewing ?? false;
+}
+
+watch(
+  () => [props.backend, props.sessionId] as const,
+  ([backend, sessionId]) => {
+    savePaneDraft(activeComposerKey);
+    activeComposerKey = composerKey(backend, sessionId);
+    restorePaneDraft(activeComposerKey);
+  },
+  { immediate: true, flush: "sync" },
+);
+watch([text, attachments, previewing], () => savePaneDraft(activeComposerKey), { deep: true });
+onBeforeUnmount(() => savePaneDraft(activeComposerKey));
 
 const busy = computed(() => props.running || props.parallelSending);
 const canUseParallelModels = computed(
@@ -533,10 +601,23 @@ function addFiles(files: FileList | File[]): void {
     if (notes.length > 0) flashNotice(notes.join("；"));
     return;
   }
-  void readAttachments(list).then(({ staged, notes: stageNotes }) => {
-    if (staged.length > 0) attachments.value = [...attachments.value, ...staged];
-    flashNotice([...notes, ...stageNotes].join("；"));
-  });
+  // Pin the staging to the target it started in: a Word conversion that
+  // settles after the user switched sessions (or the composer unmounted)
+  // must not drop its chips into the new context — they would cross
+  // sessions and projects. Rejected staging simply vanishes; the file can
+  // be re-attached where it belongs.
+  const targetAtStart = attachmentTargetKey(props.backend, props.sessionId);
+  changePendingAttachmentReads(targetAtStart, 1);
+  void readAttachmentsBound(
+    list,
+    () => attachmentTargetKey(props.backend, props.sessionId) !== targetAtStart,
+  )
+    .then(({ staged, notes: stageNotes }) => {
+      if (staged.length > 0) attachments.value = [...attachments.value, ...staged];
+      flashNotice([...notes, ...stageNotes].join("；"));
+    })
+    .catch(() => {})
+    .finally(() => changePendingAttachmentReads(targetAtStart, -1));
 }
 
 function onFilePicked(event: Event): void {
@@ -731,7 +812,12 @@ function onEnterKey(event: KeyboardEvent): void {
 }
 
 async function submit(): Promise<void> {
+  if (attachmentsReading.value) return;
   const value = text.value.trim();
+  const sentText = text.value;
+  const sentAttachments = attachments.value;
+  const sentPreviewing = previewing.value;
+  const sentTarget = activeComposerKey;
   // A run in flight no longer blocks the composer: the prompt queues behind it
   // (state.sendPromptToBackend decides), so `busy` only gates parallel sends,
   // which need the whole session to themselves.
@@ -742,6 +828,17 @@ async function submit(): Promise<void> {
   }
   if (
     parallelMode.value &&
+    !canAttach.value &&
+    attachments.value.some((attachment) => attachment.mime.startsWith("image/"))
+  ) {
+    flashNotice(t("input.parallelNoImageSupport"));
+    return;
+  }
+  // Attachment capability is checked against the FINAL payload at send time:
+  // a chip staged under a vision model then switched to a text-only model
+  // would otherwise go out with an image the backend cannot read.
+  if (
+    !parallelMode.value &&
     !canAttach.value &&
     attachments.value.some((attachment) => attachment.mime.startsWith("image/"))
   ) {
@@ -774,11 +871,21 @@ async function submit(): Promise<void> {
       return;
     }
   } else {
-    emit("send", value, promptAttachments);
+    // false = refused (full queue, backend gone): keep text and attachments —
+    // the composer holds the only copy of this draft.
+    const accepted = await props.send(value, promptAttachments);
+    if (accepted === false) return;
   }
-  text.value = "";
-  attachments.value = [];
-  previewing.value = false;
+  if (
+    activeComposerKey === sentTarget &&
+    text.value === sentText &&
+    attachments.value === sentAttachments &&
+    previewing.value === sentPreviewing
+  ) {
+    text.value = "";
+    attachments.value = [];
+    previewing.value = false;
+  }
 }
 
 /**
@@ -787,16 +894,33 @@ async function submit(): Promise<void> {
  * on purpose, because the user is saying "this instead", not "this after".
  */
 function interrupt(): void {
+  if (attachmentsReading.value) return;
   const value = text.value.trim();
   if (!value) return;
   if (parallelMode.value) {
     flashNotice(t("input.queueNoParallel"));
     return;
   }
-  emit("interrupt", value, toPromptAttachments(attachments.value));
-  text.value = "";
-  attachments.value = [];
-  previewing.value = false;
+  const sentText = text.value;
+  const sentAttachments = attachments.value;
+  const sentPreviewing = previewing.value;
+  const sentTarget = activeComposerKey;
+  void (async () => {
+    // false = the interrupt was refused (abort failed, send refused): keep
+    // the draft — the composer holds the only copy.
+    const accepted = await props.interrupt(value, toPromptAttachments(attachments.value));
+    if (accepted === false) return;
+    if (
+      activeComposerKey === sentTarget &&
+      text.value === sentText &&
+      attachments.value === sentAttachments &&
+      previewing.value === sentPreviewing
+    ) {
+      text.value = "";
+      attachments.value = [];
+      previewing.value = false;
+    }
+  })();
 }
 
 /** Pane host pulls this after a new conversation so the first prompt starts typing at once. */

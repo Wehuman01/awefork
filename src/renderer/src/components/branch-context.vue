@@ -279,7 +279,9 @@
           @keydown.esc.stop="closeFind(true)"
         />
         <span v-if="searchQuery.trim()" class="pf-count">{{
-          t("branch.findCount", { index: findIndex + 1, total: paneFindTotal })
+          paneFindTotal > 0
+            ? t("branch.findCount", { index: findIndex + 1, total: paneFindTotal })
+            : t("branch.findEmpty")
         }}</span>
         <button type="button" class="pf-nav" :title="t('branch.findPrev')" @click="stepFind(-1)">↑</button>
         <button type="button" class="pf-nav" :title="t('branch.findNext')" @click="stepFind(1)">↓</button>
@@ -328,8 +330,8 @@
         :messages="paneMessages"
         :collapsed-user-message-id="parallelSummaryInputId ?? digestSummaryInputId"
         :collapsed-user-message-label="digestGroup ? dt('summaryInput') : pt('summaryInput')"
-        :running="isRunning"
-        :stream-parts="store.streamParts"
+        :running="paneRunning"
+        :stream-parts="paneStreamParts"
         :error="null"
         :current-mark-row="findMarkRow"
         :current-mark-in-row="findMarkInRow"
@@ -405,9 +407,10 @@
         :allow-attachments="store.capabilities.attachments"
         :context="paneContextUsage"
         :can-compress="store.capabilities.compress"
+        :session-id="store.selectedId"
         :send-parallel="settings.labs.parallelModels ? sendParallel : undefined"
-        @send="send"
-        @interrupt="interrupt"
+        :send="send"
+        :interrupt="interrupt"
         @abort="abort"
         @set-model="onSetModel"
         @toggle-favorite="toggleFavoriteModel"
@@ -454,6 +457,7 @@ import {
   isTurnMarked,
   paneComposerModel,
   paneContextUsage,
+  paneFollowsTip,
   paneMessages,
   paneTurn,
   parallelGroupForSession,
@@ -466,6 +470,7 @@ import {
   selectedSession,
   selectSession,
   selectTurn,
+  selectTurnByMessageId,
   sendComparePrompt,
   sendPanePrompt,
   sendParallelPrompt,
@@ -575,6 +580,10 @@ const findTurnCounts = computed(() =>
 
 const paneFindTotal = computed(() => findTurnCounts.value.reduce((sum, n) => sum + n, 0));
 
+watch(searchQuery, () => {
+  findIndex.value = 0;
+});
+
 /** The turn the current hit sits on: first turn whose cumulative count
  *  passes findIndex. -1 = the index points past the last hit (empty query,
  *  or the turn list shrank) — no current turn. */
@@ -665,39 +674,23 @@ watch(findTurnCounts, (counts) => {
 function stepFind(delta: number): void {
   const total = paneFindTotal.value;
   if (total === 0) return;
-  const counts = findTurnCounts.value;
-  const turnPos = findCurrentTurnPos.value;
-  // Same-turn hop: the pane already shows this turn; the ordinal shift alone
-  // re-renders the marks, then the current one scrolls into view.
-  if (turnPos >= 0 && pane.value?.index === turnPos) {
+  let targetPos = findCurrentTurnPos.value;
+  // The ordinal already names a real hit, but the pane may still be showing
+  // another turn (e.g. a new query starts at hit 1). Land that hit first;
+  // don't increment and then skip it while trying to catch the pane up.
+  if (targetPos < 0) {
+    findIndex.value = delta >= 0 ? 0 : total - 1;
+    targetPos = findCurrentTurnPos.value;
+  } else if (pane.value?.index === targetPos) {
     findIndex.value = (findIndex.value + delta + total) % total;
-    void scrollCurrentHitIntoView();
-    return;
+    targetPos = findCurrentTurnPos.value;
   }
-  // Cross-turn: pick the neighbouring turn with hits (wrapping), move the
-  // pane to it, and park the ordinal at that turn's first (or last) hit.
-  const dir = delta >= 0 ? 1 : -1;
-  const n = counts.length;
-  let target = -1;
-  let before = 0;
-  let targetCount = 0;
-  for (let step = 1; step <= n; step += 1) {
-    const pos = (turnPos + dir * step + n * 2) % n;
-    if ((counts[pos] ?? 0) === 0) continue;
-    target = pos;
-    targetCount = counts[pos] ?? 0;
-    before = 0;
-    for (let i = 0; i < pos; i += 1) before += counts[i] ?? 0;
-    break;
-  }
-  if (target < 0) return;
-  const turn = findTurns.value[target];
+
+  const turn = targetPos < 0 ? undefined : findTurns.value[targetPos];
   if (!turn) return;
-  findIndex.value = before + (delta >= 0 ? 0 : targetCount - 1);
-  const node = turnGraph.value.nodes.find(
-    (item) => item.id === `${turn.sessionId}:${turn.messageId}`,
-  );
-  if (node) void selectTurn(node);
+  // Move by message id: inherited-prefix turns are in buildTurns even when
+  // the canvas graph deduplicates their cards.
+  if (pane.value?.index !== targetPos) selectTurnByMessageId(turn.messageId);
   void scrollCurrentHitIntoView();
 }
 
@@ -880,7 +873,7 @@ async function sendCompare(
 }
 
 async function abortCompare(sessionId: string): Promise<string | null> {
-  return abortRunFor(sessionId);
+  return abortRunFor(store.activeBackend, sessionId);
 }
 
 function sideOf(index: number): (typeof sides)[number] {
@@ -1267,6 +1260,8 @@ const isRunning = computed(() => {
   const id = store.selectedId;
   return id != null && Boolean(store.running[id]);
 });
+const paneRunning = computed(() => isRunning.value && paneFollowsTip.value);
+const paneStreamParts = computed(() => (paneRunning.value ? store.streamParts : []));
 
 /** Prompts already waiting behind this session's run (0 hides the count). */
 const queuedCount = computed(() => {
@@ -1283,13 +1278,13 @@ const turnMeta = computed(() => {
   return bits.join(" · ");
 });
 
-function send(text: string, attachments: PromptAttachment[]): void {
-  void sendPanePrompt(text, attachments);
+function send(text: string, attachments: PromptAttachment[]): Promise<boolean> {
+  return sendPanePrompt(text, attachments);
 }
 
 /** Stop the running turn and send this prompt instead of queueing behind it. */
-function interrupt(text: string, attachments: PromptAttachment[]): void {
-  void interruptPanePrompt(text, attachments);
+function interrupt(text: string, attachments: PromptAttachment[]): Promise<boolean> {
+  return interruptPanePrompt(text, attachments);
 }
 
 async function sendParallel(

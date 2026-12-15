@@ -74,26 +74,43 @@ function segNodes(segs: TextSeg[]): VNodeChild[] {
   return segs.map((seg) => (seg.hit ? hitNode(seg.text) : seg.text));
 }
 
-/** A chunk's segments woven with the paragraph's hard line breaks: `seg.text`
- *  splits on "\n" into <br>-separated runs; a hit never contains one, so a
- *  hit segment always emits whole. */
+/**
+ * A chunk's segments woven with its original line breaks. A mark boundary is
+ * not a line break: only a newline present in an unmarked source segment may
+ * produce <br>. The old implementation inserted one before every hit, which
+ * turned a single sentence into three lines when find was active.
+ */
 function breakNodes(segs: TextSeg[]): VNodeChild[] {
   const out: VNodeChild[] = [];
-  let first = true;
   for (const seg of segs) {
     if (seg.hit) {
-      if (!first) out.push(h("br"));
       out.push(hitNode(seg.text));
-      first = false;
       continue;
     }
-    for (const run of seg.text.split("\n")) {
-      if (!first) out.push(h("br"));
-      if (run !== "") out.push(run);
-      first = false;
+    const runs = seg.text.split("\n");
+    for (let i = 0; i < runs.length; i += 1) {
+      if (i > 0) out.push(h("br"));
+      const run = runs[i];
+      if (run) out.push(run);
     }
   }
   return out;
+}
+
+/**
+ * Marks emitted so far in THIS MarkdownView's walk, counting text, inline
+ * code AND code-block hits in one sequence — the same order find.ts's
+ * counter uses. Code blocks receive their block-relative current index
+ * through codeCurrentIndex at render time.
+ */
+function countSegHits(text: string): number {
+  const re = findMatcher.value;
+  if (!re || text === "") return 0;
+  let count = 0;
+  for (const match of text.matchAll(re)) {
+    if ((match[0]?.length ?? 0) > 0) count += 1;
+  }
+  return count;
 }
 
 function renderInline(nodes: readonly MdInline[]): VNodeChild[] {
@@ -163,12 +180,21 @@ function renderBlock(block: MdBlock): VNode {
       return h("p", { class: "md-p" }, renderInline(block.inline));
     case "heading":
       return h(`h${Math.min(block.level, 6)}`, { class: "md-h" }, renderInline(block.inline));
-    case "code":
-      return h(CodeBlock, {
+    case "code": {
+      // Block-relative current index: how many marks this message emitted
+      // before the block, against the current row-relative ordinal.
+      const currentMarkIndex = findCurrentOrdinal >= 0 ? findCurrentOrdinal - markOrdinal : -1;
+      const vnode = h(CodeBlock, {
         lang: block.lang,
         code: block.code,
         segs: splitOnTerm(block.code, findMatcher.value),
+        currentMarkIndex,
       });
+      // CodeBlock renders marks in its own component, so advance this walk's
+      // ordinal here to keep later inline marks aligned with the same stream.
+      markOrdinal += countSegHits(block.code);
+      return vnode;
+    }
     case "mathBlock":
       return h("div", { class: "md-math md-math-display", innerHTML: renderTex(block.tex, true) });
     case "hr":

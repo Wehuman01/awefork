@@ -98,8 +98,29 @@ describe("message searcher", () => {
       terms: ["重试"],
       excludes: [],
     });
-    expect(result.scanned).toBe(1);
+    // The unreadable session counts as scanned (the fetch was attempted) but
+    // contributes no hit; the readable one still matches.
+    expect(result.scanned).toBe(2);
     expect(result.hits.map((hit) => hit.sessionId)).toEqual(["s1"]);
+  });
+
+  it("keeps the early-exit quota moving after an unreadable recent session", async () => {
+    const calls: string[] = [];
+    const bodies = Object.fromEntries(
+      Array.from({ length: 1_000 }, (_, i) => [`s${i}`, [message(`m${i}`, "matching topic")]]),
+    );
+    delete bodies.s0;
+    const searcher = createMessageSearcher(() => Promise.resolve(adapterWith(bodies, calls)));
+    const result = await searcher.search(
+      Array.from({ length: 1_000 }, (_, i) => target(`s${i}`)),
+      { terms: ["matching"], excludes: [] },
+    );
+
+    expect(result.hits).toHaveLength(MAX_HIT_SESSIONS);
+    expect(result.hits[0]?.sessionId).toBe("s1");
+    // One failed fetch is a decided row, not a hole that makes the scanner
+    // read the remaining 900+ sessions to fill an already-full result quota.
+    expect(calls.length).toBeLessThan(100);
   });
 
   it("caps snippet rows per session at two", async () => {

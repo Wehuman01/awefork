@@ -252,6 +252,7 @@ async function runDigest(
   // its summary session is where the answer belongs.
   const summaryId = h.state.digestGroups.at(-1)?.summarySessionId ?? "";
   expect(summaryId).not.toBe("");
+  h.emit({ type: "message.started", sessionId: summaryId, messageId: `ans-${summaryId}` });
   h.append(summaryId, row(`ans-${summaryId}`, "assistant", answer));
   h.emit({ type: "session.idle", sessionId: summaryId });
   await vi.advanceTimersByTimeAsync(2_000);
@@ -360,6 +361,7 @@ describe("story digests", () => {
     h.releasePrompts();
     const secondId = group.summarySessionId ?? "";
     expect(secondId).not.toBe(firstSummaryId);
+    h.emit({ type: "message.started", sessionId: secondId, messageId: `ans-${secondId}` });
     h.append(secondId, row(`ans-${secondId}`, "assistant", "第二次总结"));
     h.emit({ type: "session.idle", sessionId: secondId });
     await vi.advanceTimersByTimeAsync(2_000);

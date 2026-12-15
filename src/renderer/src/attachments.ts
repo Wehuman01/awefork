@@ -143,6 +143,44 @@ export async function readAttachments(
   return { staged, notes };
 }
 
+/**
+ * Cancelled staging: readAttachments resolved AFTER its caller's context moved
+ * on (session switch, draft close). The result must not be written into the
+ * new context — the chips would cross sessions and projects.
+ */
+export class StaleStage extends Error {}
+
+/**
+ * Read files into staged chips, but reject if the staging's target changes
+ * before it completes. The composer passes a closure reading its CURRENT
+ * backend/session/draft target so late conversions cannot cross contexts.
+ */
+export async function readAttachmentsBound(
+  files: FileList | File[],
+  isStale: () => boolean,
+  extractDocumentText: DocumentTextExtractor = extractViaIpc,
+): Promise<StageResult> {
+  const pending = readAttachments(files, extractDocumentText);
+  return new Promise<StageResult>((resolve, reject) => {
+    const poll = setInterval(() => {
+      if (!isStale()) return;
+      clearInterval(poll);
+      reject(new StaleStage("staging context changed"));
+    }, 120);
+    pending.then(
+      (result) => {
+        clearInterval(poll);
+        if (isStale()) reject(new StaleStage("staging context changed"));
+        else resolve(result);
+      },
+      (error) => {
+        clearInterval(poll);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** Flatten staged attachments into the IPC prompt payload. */
 export function toPromptAttachments(list: DraftAttachment[]): PromptAttachment[] {
   return list.map((a) => ({ mime: a.mime, filename: a.name, dataUrl: a.dataUrl }));

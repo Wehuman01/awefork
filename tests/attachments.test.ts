@@ -5,6 +5,8 @@ import {
   MAX_IMAGE_BYTES,
   MAX_TEXT_BYTES,
   readAttachments,
+  readAttachmentsBound,
+  StaleStage,
   toPromptAttachments,
 } from "../src/renderer/src/attachments";
 import { fileKind } from "../src/shared/attachment-kinds";
@@ -157,6 +159,21 @@ describe("readAttachments", () => {
     const decoded = decodeDataUrl(staged[0]?.dataUrl ?? "");
     expect(decoded).not.toContain("\ufffd");
     expect(decoded.endsWith("[truncated after 1 MB]")).toBe(true);
+  });
+});
+
+describe("readAttachmentsBound", () => {
+  test("rejects results when their target has already changed", async () => {
+    const file = new File(["draft"], "notes.txt", { type: "text/plain" });
+    await expect(readAttachmentsBound([file], () => true, noDocuments)).rejects.toBeInstanceOf(
+      StaleStage,
+    );
+  });
+
+  test("returns staged chips while the original target is still active", async () => {
+    const file = new File(["draft"], "notes.txt", { type: "text/plain" });
+    const result = await readAttachmentsBound([file], () => false, noDocuments);
+    expect(result.staged).toHaveLength(1);
   });
 });
 

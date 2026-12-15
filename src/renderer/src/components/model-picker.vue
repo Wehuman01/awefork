@@ -169,6 +169,37 @@ watch(navRows, (rows, oldRows) => {
   highlighted.value = rows.findIndex((r) => `${r.providerId}:${r.modelId}` === key);
 });
 
+// Typing moves the highlight to the first MATCHING row; clearing the query
+// restores the current model's row. Without this, Enter after a narrowed
+// search confirms the default model — the one row the user filtered AWAY from.
+watch(query, (needle) => {
+  if (needle.trim() === "") {
+    highlighted.value = props.modelValue
+      ? navRows.value.findIndex(
+          (row) =>
+            row.providerId === props.modelValue?.providerId &&
+            row.modelId === props.modelValue?.modelId,
+        )
+      : -1;
+    return;
+  }
+  const rows = navRows.value;
+  const preferred = props.modelValue
+    ? rows.findIndex(
+        (row) =>
+          row.providerId === props.modelValue?.providerId &&
+          row.modelId === props.modelValue?.modelId,
+      )
+    : -1;
+  // Keep the current pick highlighted when it survives the filter; otherwise
+  // lead with the first match.
+  if (preferred >= 0) {
+    highlighted.value = preferred;
+  } else {
+    highlighted.value = rows.length > 0 ? 0 : -1;
+  }
+});
+
 type Entry =
   | { kind: "header"; label: string }
   | { kind: "row"; option: ModelOption; index: number };
@@ -222,7 +253,16 @@ function show(): void {
   place();
   open.value = true;
   query.value = "";
-  highlighted.value = props.modelValue ? 0 : -1;
+  // Start the highlight on the CURRENT model's row, not the default row:
+  // Enter then confirms what the button already shows, instead of silently
+  // switching to the agent default. A cleared pick (null) keeps the default.
+  highlighted.value = props.modelValue
+    ? navRows.value.findIndex(
+        (row) =>
+          row.providerId === props.modelValue?.providerId &&
+          row.modelId === props.modelValue?.modelId,
+      )
+    : -1;
   void nextTick(() => {
     searchEl.value?.focus();
     // when the button sits too close to the window top, flip the popover below it

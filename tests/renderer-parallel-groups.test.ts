@@ -228,6 +228,7 @@ afterEach(() => {
 });
 
 async function settle(h: Awaited<ReturnType<typeof bootState>>, id: string, text: string) {
+  h.emit({ type: "message.started", sessionId: id, messageId: `answer-${id}` });
   h.append(id, row(`answer-${id}`, "assistant", text));
   h.emit({ type: "session.idle", sessionId: id });
   await vi.advanceTimersByTimeAsync(2_000);
@@ -311,6 +312,10 @@ describe("parallel reading groups", () => {
     expect(required(second.targets[0]).sessionId).toBe(required(first.targets[0]).sessionId);
     expect(h.state.parallelGroupForSession("codex", "fork-1")).toBe(first);
     expect(h.state.parallelGroupForSession("opencode", "fork-1")).toBe(second);
+    h.emit(
+      { type: "message.started", sessionId: "fork-1", messageId: "opencode-answer" },
+      "opencode",
+    );
     h.append("fork-1", row("opencode-answer", "assistant", "只能属于 opencode"), "opencode");
     h.emit({ type: "session.idle", sessionId: "fork-1" }, "opencode");
     await vi.advanceTimersByTimeAsync(2_000);
@@ -356,6 +361,11 @@ describe("parallel reading groups", () => {
       row("tool-step", "assistant", "调用工具中", { finish: "tool-calls" }),
       row("streaming", "assistant", "正文还没完成", { completedAt: null, finish: null }),
     ]);
+    h.emit({
+      type: "message.started",
+      sessionId: required(target.sessionId),
+      messageId: "streaming",
+    });
     h.emit({ type: "session.idle", sessionId: required(target.sessionId) });
     await vi.advanceTimersByTimeAsync(400);
     expect(target.status).not.toBe("done");
@@ -378,6 +388,11 @@ describe("parallel reading groups", () => {
     expect(target.baselineMessageIds).toEqual(["old-user", "old-answer"]);
     // A successful send can precede visibility of its new user/assistant rows.
     h.histories.set(h.key("codex", required(target.sessionId)), inheritedRows);
+    h.emit({
+      type: "message.started",
+      sessionId: required(target.sessionId),
+      messageId: "new-answer",
+    });
     h.emit({ type: "session.idle", sessionId: required(target.sessionId) });
     await vi.advanceTimersByTimeAsync(2_000);
     expect(target.status).toBe("unknown");

@@ -96,7 +96,8 @@
       v-model="text"
       :placeholder="t('compare.placeholder')"
       rows="2"
-      @keydown.enter.exact="onEnterKey"
+      @keydown.meta.enter="onSubmitKey"
+      @keydown.ctrl.enter="onSubmitKey"
       @keydown.tab.prevent="onTabKey"
       @paste="onPaste"
     ></textarea>
@@ -107,7 +108,7 @@
 
     <div class="cmp-composer-foot">
       <span class="cmp-composer-hint">{{ t("compare.hint") }}</span>
-      <button type="submit" class="send" :disabled="!canSend">{{ sendLabel }}</button>
+        <button type="submit" class="send" :disabled="!canSend">{{ sendLabel }}</button>
     </div>
   </form>
 </template>
@@ -117,7 +118,7 @@ import { computed, ref, watch } from "vue";
 import { ATTACHMENT_ACCEPT } from "../../../shared/attachment-kinds";
 import type { ModelChoice, ModelOption, PromptAttachment } from "../../../shared/types";
 import { openLocalAttachmentPreview } from "../attachment-preview";
-import { type DraftAttachment, readAttachments, toPromptAttachments } from "../attachments";
+import { type DraftAttachment, readAttachmentsBound, toPromptAttachments } from "../attachments";
 import { listSep, t } from "../i18n";
 import {
   indentLines,
@@ -173,6 +174,25 @@ const dragOver = ref(false);
 const notice = ref("");
 const textareaEl = ref<HTMLTextAreaElement | null>(null);
 const fileInputEl = ref<HTMLInputElement | null>(null);
+const sending = ref(false);
+const pendingAttachmentReads = ref<Record<string, number>>({});
+
+function attachmentTargetKey(): string {
+  return JSON.stringify(props.targets.map((target) => target.id));
+}
+function activeSendKey(): string {
+  return JSON.stringify(selectedTargets.value.map((target) => target.id));
+}
+const attachmentsReading = computed(
+  () => (pendingAttachmentReads.value[attachmentTargetKey()] ?? 0) > 0,
+);
+function changePendingAttachmentReads(key: string, delta: number): void {
+  const count = (pendingAttachmentReads.value[key] ?? 0) + delta;
+  const next = { ...pendingAttachmentReads.value };
+  if (count > 0) next[key] = count;
+  else delete next[key];
+  pendingAttachmentReads.value = next;
+}
 
 // Key on the joined ids, not the array: targets recomputes on every running/
 // model flip, and an array source would wipe error chips mid-run — a failed
@@ -215,7 +235,9 @@ const canSend = computed(
   () =>
     text.value.trim().length > 0 &&
     readyTargets.value.length > 0 &&
-    unsupportedImageTargets.value.length === 0,
+    unsupportedImageTargets.value.length === 0 &&
+    !sending.value &&
+    !attachmentsReading.value,
 );
 const sendLabel = computed(() => {
   const count = readyTargets.value.length;
@@ -261,10 +283,15 @@ function addFiles(files: FileList | File[]): void {
     flashNotice(t("compare.attachUnsupported"));
     return;
   }
-  void readAttachments([...files]).then(({ staged, notes }) => {
-    if (staged.length > 0) attachments.value = [...attachments.value, ...staged];
-    if (notes.length > 0) flashNotice(notes.join("；"));
-  });
+  const targetAtStart = attachmentTargetKey();
+  changePendingAttachmentReads(targetAtStart, 1);
+  void readAttachmentsBound([...files], () => attachmentTargetKey() !== targetAtStart)
+    .then(({ staged, notes }) => {
+      if (staged.length > 0) attachments.value = [...attachments.value, ...staged];
+      if (notes.length > 0) flashNotice(notes.join("；"));
+    })
+    .catch(() => {})
+    .finally(() => changePendingAttachmentReads(targetAtStart, -1));
 }
 
 function onFilePicked(event: Event): void {
@@ -329,32 +356,48 @@ function onPaste(event: ClipboardEvent): void {
   });
 }
 
-function onEnterKey(event: KeyboardEvent): void {
+async function submit(): Promise<void> {
+  if (!canSend.value || sending.value) return;
+  const targets = readyTargets.value;
+  const models = Object.fromEntries(targets.map((target) => [target.id, target.model]));
+  const targetKey = activeSendKey();
+  const sentText = text.value;
+  const sentAttachments = attachments.value;
+  const sentPreviewing = previewing.value;
+  sending.value = true;
+  errors.value = {};
+  try {
+    const results = await props.send(
+      targets.map((target) => target.id),
+      sentText.trim(),
+      models,
+      toPromptAttachments(sentAttachments),
+    );
+    if (activeSendKey() !== targetKey) return;
+    const failed = Object.fromEntries(
+      results.flatMap((result) => (result.error ? [[result.sessionId, result.error]] : [])),
+    );
+    errors.value = failed;
+    const allAccepted = results.length === targets.length && Object.keys(failed).length === 0;
+    if (
+      allAccepted &&
+      text.value === sentText &&
+      attachments.value === sentAttachments &&
+      previewing.value === sentPreviewing
+    ) {
+      text.value = "";
+      attachments.value = [];
+      previewing.value = false;
+    }
+  } finally {
+    sending.value = false;
+  }
+}
+
+function onSubmitKey(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return;
   event.preventDefault();
   void submit();
-}
-
-async function submit(): Promise<void> {
-  if (!canSend.value) return;
-  const targets = readyTargets.value;
-  const models = Object.fromEntries(targets.map((target) => [target.id, target.model]));
-  errors.value = {};
-  const results = await props.send(
-    targets.map((target) => target.id),
-    text.value.trim(),
-    models,
-    toPromptAttachments(attachments.value),
-  );
-  const failed = Object.fromEntries(
-    results.flatMap((result) => (result.error ? [[result.sessionId, result.error]] : [])),
-  );
-  errors.value = failed;
-  if (Object.keys(failed).length < results.length) {
-    text.value = "";
-    attachments.value = [];
-    previewing.value = false;
-  }
 }
 
 async function stop(sessionId: string): Promise<void> {

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AweforkApi } from "../src/shared/awefork-api";
 import type { BackendEventEnvelope, BackendId } from "../src/shared/backend";
+import type { TurnNode } from "../src/shared/canvas-graph";
 import type {
+  AgentEvent,
   ChatMessage,
   ModelChoice,
   PersistedComposer,
@@ -86,6 +88,10 @@ function turnNode() {
   };
 }
 
+function stubNode(): TurnNode {
+  return { ...turnNode(), id: "s1::stub", kind: "stub", messageId: null } as TurnNode;
+}
+
 async function bootState(
   options: {
     composer?: PersistedComposer | null;
@@ -102,6 +108,7 @@ async function bootState(
   vi.resetModules();
   const saves: Array<{ backend: BackendId; value: PersistedComposer | null }> = [];
   let forkDeferred: ((session: SessionSummary) => void) | null = null;
+  let onEnvelope: ((envelope: BackendEventEnvelope) => void) | null = null;
   const api: AweforkApi = {
     ready: async () => ({ ok: true }),
     sessions: vi.fn(async (backend: BackendId) =>
@@ -181,7 +188,10 @@ async function bootState(
     openRelease: async () => ({ ok: true }),
     fileChanges: async () => null,
     fileChangeDiff: async () => null,
-    onEvent: (_handler: (envelope: BackendEventEnvelope) => void) => () => {},
+    onEvent: (handler: (envelope: BackendEventEnvelope) => void) => {
+      onEnvelope = handler;
+      return () => {};
+    },
     ...createOverviewLedgerMock(),
     ...createOverviewCacheMock(),
     ...createDiagnosticsMock(),
@@ -195,6 +205,7 @@ async function bootState(
     api,
     saves,
     resolveFork: (session: SessionSummary = OPENCODE) => forkDeferred?.(session),
+    emit: (event: AgentEvent, backend: BackendId = "opencode") => onEnvelope?.({ backend, event }),
     openDraft: state.openDraft,
     setDraftText: state.setDraftText,
     sendDraft: state.sendDraft,
@@ -272,6 +283,63 @@ describe("composer persistence × backend switch", () => {
       backend: "opencode",
       value: expect.objectContaining({ draft: null }),
     });
+  });
+
+  it("routes a canvas tip draft through the session queue while it is running", async () => {
+    const h = await bootState();
+    h.openDraft(stubNode());
+    h.setDraftText("等当前回合结束");
+    h.emit({ type: "message.started", sessionId: "s1", messageId: "running" });
+
+    await h.sendDraft();
+
+    expect(h.mod.queuedPromptCount("opencode", "s1")).toBe(1);
+    expect(h.api.prompt).not.toHaveBeenCalled();
+    expect(h.store.draft).toBeNull();
+  });
+
+  it("keeps a canvas draft when that session's queue refuses it", async () => {
+    const h = await bootState();
+    h.emit({ type: "message.started", sessionId: "s1", messageId: "running" });
+    for (let index = 0; index < 5; index += 1) {
+      await h.mod.sendPromptTo("s1", `queued ${index}`);
+    }
+    h.openDraft(stubNode());
+    h.setDraftText("不能丢");
+
+    await h.sendDraft();
+
+    expect(h.mod.queuedPromptCount("opencode", "s1")).toBe(5);
+    expect(h.store.draft?.text).toBe("不能丢");
+  });
+
+  it("keeps the canvas draft when the prompt is refused", async () => {
+    const h = await bootState();
+    h.openDraft(stubNode());
+    h.setDraftText("保留以便重试");
+    h.api.prompt = async () => {
+      throw new Error("provider unavailable");
+    };
+
+    await h.sendDraft();
+
+    expect(h.store.draft?.text).toBe("保留以便重试");
+    expect(h.store.actionError).toContain("provider unavailable");
+  });
+
+  it("does not spend edits made while a canvas send is waiting on its fork", async () => {
+    const h = await bootState();
+    h.openDraft(turnNode());
+    h.setDraftText("送出去的版本");
+    const sending = h.sendDraft();
+    await vi.advanceTimersByTimeAsync(0);
+    h.setDraftText("用户后来补的内容");
+    h.resolveFork();
+
+    await sending;
+
+    expect(h.api.prompt).toHaveBeenCalledWith("opencode", "s1", "送出去的版本", null, []);
+    expect(h.store.draft?.text).toBe("用户后来补的内容");
   });
 
   it("filters restored pane model picks down to sessions that still exist", async () => {
@@ -396,7 +464,7 @@ describe("explicit prompt targets", () => {
     const h = await bootState();
     h.api.abort = vi.fn(async () => {});
 
-    expect(await h.mod.abortRunFor("s2")).toBeNull();
+    expect(await h.mod.abortRunFor("opencode", "s2")).toBeNull();
     expect(h.api.abort).toHaveBeenCalledWith("opencode", "s2");
   });
 });

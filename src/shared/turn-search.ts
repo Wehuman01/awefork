@@ -39,24 +39,41 @@ export function searchTurns(
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (terms.length === 0) return [];
 
+  // Prompt bodies live in the flat message rows. Looking them up with
+  // Array.find for every node turned one search keystroke into O(turns ×
+  // messages); build one session-local index and reuse it for this scan.
+  const messageIndexes = new Map<string, Map<string, ChatMessage>>();
+  const promptFor = (node: TurnNode): string => {
+    if (!node.messageId) return node.title;
+    const rows = messages?.[node.sessionId];
+    if (!rows) return node.title;
+    let index = messageIndexes.get(node.sessionId);
+    if (!index) {
+      index = new Map(rows.map((message) => [message.id, message]));
+      messageIndexes.set(node.sessionId, index);
+    }
+    return index.get(node.messageId)?.text || node.title;
+  };
+
   const hits: (TurnSearchHit & { rank: number; createdAt: number })[] = [];
   for (const node of nodes) {
     if (node.kind !== "turn") continue;
-    const fields: { field: HitField; text: string }[] = [
+    const fields: { field: HitField; text: string; lowered: string }[] = [
       // The card title is only the prompt's first line; with messages in hand
       // the whole prompt body becomes searchable too.
-      { field: "prompt", text: promptText(node, messages) },
+      { field: "prompt", text: promptFor(node), lowered: "" },
       // A failed run's preview is empty — the error string is its only content.
-      { field: "preview", text: node.preview || node.error || "" },
-      { field: "tool", text: node.toolNames.join(" ") },
+      { field: "preview", text: node.preview || node.error || "", lowered: "" },
+      { field: "tool", text: node.toolNames.join(" "), lowered: "" },
     ];
+    for (const field of fields) field.lowered = field.text.toLowerCase();
 
     let best: { field: HitField; index: number; length: number } | null = null;
     let matchedAll = true;
     for (const term of terms) {
       let termHit: { field: HitField; index: number; length: number } | null = null;
-      for (const { field, text } of fields) {
-        const index = text.toLowerCase().indexOf(term);
+      for (const { field, lowered } of fields) {
+        const index = lowered.indexOf(term);
         if (index === -1) continue;
         if (
           !termHit ||
@@ -100,13 +117,6 @@ export function searchTurns(
       matchStart: hit.matchStart,
       matchLength: hit.matchLength,
     }));
-}
-
-/** The turn's full prompt body from the message rows; the card title as fallback. */
-function promptText(node: TurnNode, messages?: Record<string, ChatMessage[]>): string {
-  if (!node.messageId) return node.title;
-  const user = messages?.[node.sessionId]?.find((m) => m.id === node.messageId);
-  return user?.text || node.title;
 }
 
 /**

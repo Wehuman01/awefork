@@ -3,7 +3,7 @@
     ref="viewportEl"
     class="viewport"
     :class="{ panning, 'path-drag-over': pathDragOver }"
-    @wheel.prevent="onWheel"
+    @wheel="onWheel"
     @mousedown="onMouseDown"
     @dragover.prevent="onPathDragOver"
     @dragleave="onPathDragLeave"
@@ -345,7 +345,12 @@
               ? `✂ ${t("canvas.ctxNoneLabel")}`
               : `⛓ ${t("canvas.ctxInheritLabel")}`
           }}</button>
-          <button type="button" class="close" @click="dismissDraft">✕</button>
+          <button
+            type="button"
+            class="close"
+            :title="t('canvas.draftClose')"
+            @click="dismissDraft"
+          >✕</button>
         </div>
         <div v-if="(store.draft?.attachments.length ?? 0) > 0" class="draft-atts">
           <span v-for="a in store.draft?.attachments ?? []" :key="a.id" class="att-chip">
@@ -424,7 +429,7 @@
           <button
             type="button"
             class="send-btn"
-            :disabled="!store.draft?.text.trim() || store.draftSending || (draftParallel && draftParallelTargets.length < 2)"
+            :disabled="!store.draft?.text.trim() || store.draftSending || draftAttachmentsReading || (draftParallel && draftParallelTargets.length < 2)"
             :title="draftParallel && draftParallelTargets.length < 2 ? t('input.parallelNeedTwo') : undefined"
             @click="submitDraft"
           >{{ store.draftSending ? "…" : "➤" }}</button>
@@ -504,9 +509,9 @@
     </div>
     <div class="canvas-tools">
       <div class="zoom-ctl">
-        <button type="button" @click="zoomBy(0.85)">−</button>
+        <button type="button" :disabled="scale <= ZOOM_MIN + 0.001" @click="zoomBy(0.85)">−</button>
         <span>{{ Math.round(scale * 100) }}%</span>
-        <button type="button" @click="zoomBy(1.18)">＋</button>
+        <button type="button" :disabled="scale >= ZOOM_MAX - 0.001" @click="zoomBy(1.18)">＋</button>
       </div>
       <button type="button" class="fit-btn" :title="t('canvas.fitView')" @click="fitView">⛶</button>
     </div>
@@ -553,7 +558,7 @@ import { COL_GAP, draftCellFor, NODE_WIDTH } from "../../../shared/canvas-graph"
 import type { DigestStorySource } from "../../../shared/digest-types";
 import type { ModelChoice } from "../../../shared/types";
 import { openLocalAttachmentPreview } from "../attachment-preview";
-import { type DraftAttachment, readAttachments } from "../attachments";
+import { type DraftAttachment, readAttachmentsBound } from "../attachments";
 import { flashNotice, isPathDrag, readPathDrop } from "../files";
 import { formatDuration, formatTokens } from "../format";
 import { t } from "../i18n";
@@ -576,6 +581,7 @@ import {
   dismissDraft,
   enterCompare,
   forkedFromSelection,
+  hideDraft,
   insertDraftText,
   isSessionTip,
   isTurnDelete,
@@ -1046,6 +1052,10 @@ const edgesWithPoints = computed<DrawnEdge[]>(() =>
 const sequenceCount = computed(() => new Set(graph.value.nodes.map((n) => n.sessionId)).size);
 const forkCount = computed(() => graph.value.edges.filter((e) => e.kind === "fork").length);
 
+/** Zoom bounds. The floor matches fitTo's overview floor; see zoomAt. */
+const ZOOM_MIN = 0.2;
+const ZOOM_MAX = 1.8;
+
 const draftNode = computed(() =>
   store.draft ? (nodeById.value.get(store.draft.nodeId) ?? null) : null,
 );
@@ -1161,6 +1171,7 @@ const pickFromTitle = computed(
 );
 
 function submitDraft(): void {
+  if (draftAttachmentsReading.value) return;
   if (draftParallel.value) {
     void submitDraftParallel();
     return;
@@ -1203,7 +1214,7 @@ function toggleDraftParallel(): void {
 }
 
 async function submitDraftParallel(): Promise<void> {
-  if (store.draftSending) return;
+  if (store.draftSending || draftAttachmentsReading.value) return;
   if (draftParallelTargets.value.length < 2) {
     flashNotice(t("input.parallelNeedTwo"));
     return;
@@ -1218,10 +1229,10 @@ async function submitDraftParallel(): Promise<void> {
   draftParallelTargets.value = [];
 }
 
-/** Esc closes the draft — except while an IME composition owns the key. */
+/** Esc collapses the draft — the text is stashed and comes back on reopen. */
 function onDraftEsc(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return;
-  dismissDraft();
+  hideDraft();
 }
 
 /**
@@ -1278,6 +1289,30 @@ function onMouseDown(event: MouseEvent): void {
 function onWheel(event: WheelEvent): void {
   const rect = viewportEl.value?.getBoundingClientRect();
   if (!rect) return;
+  const target = event.target as HTMLElement | null;
+  // Text editing owns its own wheel input even when the textarea has not yet
+  // overflowed. In particular, don't preventDefault before returning: that
+  // used to make long draft text impossible to scroll.
+  if (!event.ctrlKey && target?.closest("textarea, input, [contenteditable='true']")) return;
+  // A scrollable surface under the cursor (a scrolled card) consumes the wheel
+  // first: zooming while the user is reading a long
+  // draft turns every scroll into a surprise re-frame. Only when nothing can
+  // scroll does the wheel zoom the canvas.
+  for (let el: HTMLElement | null = target; el && el !== viewportEl.value; el = el.parentElement) {
+    const scrollable = el.scrollHeight > el.clientHeight + 1;
+    if (scrollable && el.tagName !== "CANVAS") {
+      const atTop = el.scrollTop <= 0;
+      const atBottom = el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
+      const goingDown = event.deltaY > 0;
+      // Consume while there is room to scroll in the wheel's direction; the
+      // browser already scrolled it (the wheel event is non-passive here, but
+      // the textarea is the default target — do nothing and let it scroll).
+      if ((goingDown && !atBottom) || (!goingDown && !atTop)) return;
+    }
+  }
+  // Trackpad pinch (ctrlKey) and plain wheel both zoom, matching Figma:
+  // wheel down / pinch in = zoom out toward the cursor.
+  event.preventDefault();
   zoomAt(event.clientX - rect.left, event.clientY - rect.top, event.deltaY < 0 ? 1.08 : 0.93);
 }
 
@@ -1291,7 +1326,10 @@ function zoomAt(px: number, py: number, factor: number): void {
   loadingAnchorId = null;
   userAdjustedView = true;
   overviewProvisional = false;
-  const next = Math.min(1.8, Math.max(0.45, scale.value * factor));
+  // Floor matches fitTo's overview floor (0.2): with the old 0.45 floor, a
+  // fit-to-view at 27% left the − button mathematically unable to zoom out,
+  // so clicking it zoomed IN instead — the control read reversed.
+  const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, scale.value * factor));
   const applied = next / scale.value;
   tx.value = px - (px - tx.value) * applied;
   ty.value = py - (py - ty.value) * applied;
@@ -1547,6 +1585,16 @@ watch(
     if (!request) return;
     pendingJump = request.nodeId;
     resolvePendingJump();
+  },
+);
+
+// A draft composer just opened (or was re-requested): focus its textarea so
+// the user can type immediately — no extra click after ＋.
+watch(
+  () => store.draftFocusRequest,
+  (request) => {
+    if (!request) return;
+    void nextTick(() => draftTextarea.value?.focus());
   },
 );
 
@@ -2007,6 +2055,25 @@ function draftAttachments(): readonly DraftAttachment[] {
   return store.draft?.attachments ?? [];
 }
 
+const pendingDraftAttachmentReads = ref<Record<string, number>>({});
+function draftAttachmentKey(
+  backend: string,
+  draft: { sessionId: string; atMessageId: string | null } | null,
+): string | null {
+  return draft ? JSON.stringify([backend, draft.sessionId, draft.atMessageId]) : null;
+}
+const draftAttachmentsReading = computed(() => {
+  const key = draftAttachmentKey(store.activeBackend, store.draft);
+  return key !== null && (pendingDraftAttachmentReads.value[key] ?? 0) > 0;
+});
+function changeDraftAttachmentReads(key: string, delta: number): void {
+  const count = (pendingDraftAttachmentReads.value[key] ?? 0) + delta;
+  const next = { ...pendingDraftAttachmentReads.value };
+  if (count > 0) next[key] = count;
+  else delete next[key];
+  pendingDraftAttachmentReads.value = next;
+}
+
 function onDraftPaste(event: ClipboardEvent): void {
   const files = event.clipboardData?.files;
   if (!files || files.length === 0) return;
@@ -2028,9 +2095,21 @@ function onDraftPaste(event: ClipboardEvent): void {
   list = list.filter((f) => fileKind(f) !== "unsupported");
   if (list.length === 0) return;
   event.preventDefault();
-  void readAttachments(list).then(({ staged }) => {
-    setDraftAttachments([...draftAttachments(), ...staged]);
-  });
+  // Pin the staging to the draft it started in: a document conversion that
+  // settles after the composer moved to another node (or closed) must not
+  // attach into the new target.
+  const targetAtStart = draftAttachmentKey(store.activeBackend, store.draft);
+  if (targetAtStart === null) return;
+  changeDraftAttachmentReads(targetAtStart, 1);
+  void readAttachmentsBound(
+    list,
+    () => draftAttachmentKey(store.activeBackend, store.draft) !== targetAtStart,
+  )
+    .then(({ staged }) => {
+      setDraftAttachments([...draftAttachments(), ...staged]);
+    })
+    .catch(() => {})
+    .finally(() => changeDraftAttachmentReads(targetAtStart, -1));
 }
 
 function removeDraftAttachment(id: string): void {

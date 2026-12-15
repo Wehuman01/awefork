@@ -266,6 +266,14 @@ function backendLabel(backend: BackendId | null): string {
 
 async function pickBackend(backend: BackendId): Promise<void> {
   backendOpen.value = false;
+  // The active backend's row is already "where you are": in multi-window it
+  // focuses this window (no dialog needed), and in-place switching to itself
+  // is a no-op — asking "switch to opencode?" while running opencode read
+  // as a broken loop.
+  if (backend === activeBackend.value) {
+    if (multiWindow.value) await openAgentWindow(backend);
+    return;
+  }
   pendingBackend.value = backend;
 }
 

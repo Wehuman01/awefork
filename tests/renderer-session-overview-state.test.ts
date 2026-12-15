@@ -753,6 +753,23 @@ describe("overview navigation", () => {
     expect(h.store.canvasTabs.filter((t) => t.rootId === "s2").length).toBe(1);
   });
 
+  it("restores the reading turn when switching back to a story tab", async () => {
+    const h = await bootTwoStories(true);
+    const firstTabId = h.store.activeCanvasTabId;
+    const firstTurn = h.state.turnGraph.value.nodes.find(
+      (node) => node.kind === "turn" && node.sessionId === "s1",
+    );
+    if (!firstTabId || firstTurn?.kind !== "turn") throw new Error("missing first story turn");
+    await h.state.selectTurn(firstTurn);
+    const readingPosition = h.store.selectedTurnId;
+
+    await h.state.openCanvasTab("s2");
+    await h.state.activateCanvasTab(firstTabId);
+
+    expect(h.store.selectedId).toBe("s1");
+    expect(h.store.selectedTurnId).toBe(readingPosition);
+  });
+
   it("lands quietly when the target is already the session on screen", async () => {
     const h = await bootTwoStories(true);
     const api = (globalThis as unknown as { window: { awefork: AweforkApi } }).window.awefork;

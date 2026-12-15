@@ -166,7 +166,14 @@ export const dict: Record<string, { zh: string; en: string }> = {
     en: "Describe the next step… (forks a new branch from here)",
   },
   "canvas.branchModelTitle": { zh: "用哪个模型跑这条分支", en: "Model to run this branch" },
-  "canvas.draftHint": { zh: "⌘/Ctrl ⏎ 发送 · Esc 收起", en: "⌘/Ctrl ⏎ Send · Esc Collapse" },
+  "canvas.draftHint": {
+    zh: "⌘/Ctrl ⏎ 发送 · Esc 收起（内容保留）",
+    en: "⌘/Ctrl ⏎ Send · Esc Collapse (kept)",
+  },
+  "canvas.draftClose": {
+    zh: "丢弃草稿（Esc 只是收起，内容保留）",
+    en: "Discard draft (Esc only collapses; the text is kept)",
+  },
   "canvas.offlineTitle": { zh: "{backend} 未连接", en: "{backend} not connected" },
   "canvas.offlineSub": {
     zh: "连接恢复后，点左侧「↻ 刷新」重新加载会话",
@@ -180,8 +187,8 @@ export const dict: Record<string, { zh: string; en: string }> = {
   },
   "canvas.noSessionsTitle": { zh: "这个项目还没有会话", en: "No sessions in this project yet" },
   "canvas.noSessionsSub": {
-    zh: "在终端里用 {backend} 开一场对话，它就会作为第一个节点出现在这里",
-    en: "Start a conversation with {backend} in your terminal and it will appear here as the first node",
+    zh: "点左侧项目旁的 ＋ 新建对话，或在终端里用 {backend} 开一场对话，它都会出现在这里",
+    en: "Click ＋ beside the project in the sidebar, or start a conversation with {backend} in your terminal — either way it appears here",
   },
   "canvas.layingOut": { zh: "正在铺开分支图…", en: "Laying out the branch graph…" },
   "canvas.status": {
@@ -346,6 +353,7 @@ export const dict: Record<string, { zh: string; en: string }> = {
     en: "Find in this branch…",
   },
   "branch.findCount": { zh: "第 {index} / {total} 处", en: "{index} / {total}" },
+  "branch.findEmpty": { zh: "本分支没有匹配", en: "No matches in this branch" },
   "branch.findPrev": { zh: "上一处（⇧↩）", en: "Previous (⇧↩)" },
   "branch.findNext": { zh: "下一处（↩）", en: "Next (↩)" },
   "branch.running": { zh: "○ 运行中", en: "○ Running" },
@@ -358,8 +366,8 @@ export const dict: Record<string, { zh: string; en: string }> = {
     en: "({n} tool calls, no text reply)",
   },
   "branch.emptyHint": {
-    zh: "左侧选会话，或在画布上点一张卡片。",
-    en: "Pick a session on the left, or click a card on the canvas.",
+    zh: "左侧选会话；还没有会话？点项目旁的 ＋ 新建对话。",
+    en: "Pick a session on the left, or click ＋ beside the project to start a conversation.",
   },
   "branch.turnsMeta": { zh: "{n} 个回合 · 含 {m} 继承", en: "{n} turns · {m} inherited" },
   "branch.turnsCount": { zh: "{n} 个回合", en: "{n} turns" },

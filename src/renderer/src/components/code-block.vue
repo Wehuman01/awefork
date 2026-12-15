@@ -6,12 +6,12 @@
         {{ copied ? t("code.copied") : t("code.copy") }}
       </button>
     </div>
-    <pre><code><template v-for="(seg, i) in segs" :key="i"><mark v-if="seg.hit" class="pf-hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></code></pre>
+    <pre><code><template v-for="(seg, i) in renderedSegs" :key="i"><mark v-if="seg.hit" :class="seg.current ? 'pf-hit pf-current' : 'pf-hit'">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></code></pre>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onUnmounted, ref } from "vue";
+import { computed, onUnmounted, ref } from "vue";
 import type { TextSeg } from "../find";
 import { t } from "../i18n";
 
@@ -20,7 +20,20 @@ const props = defineProps<{
   code: string;
   /** Pre-split find segments from markdown-view; undefined = whole code. */
   segs?: TextSeg[];
+  /** Which of THIS block's marks is the current hit (markdown-view's walk
+   *  computes it block-relative); -1/undefined = none. */
+  currentMarkIndex?: number;
 }>();
+
+const renderedSegs = computed(() => {
+  let ordinal = 0;
+  const segs = props.segs ?? [{ text: props.code, hit: false }];
+  return segs.map((seg) => {
+    const current = seg.hit && ordinal === (props.currentMarkIndex ?? -1);
+    if (seg.hit) ordinal += 1;
+    return { ...seg, current };
+  });
+});
 
 const copied = ref(false);
 let timer: ReturnType<typeof setTimeout> | null = null;

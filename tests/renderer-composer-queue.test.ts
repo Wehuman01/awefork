@@ -29,6 +29,7 @@ async function boot() {
   const prompts: string[] = [];
   const aborts: string[] = [];
   let promptGate: Promise<void> | null = null;
+  let abortGate: Promise<void> | null = null;
   const api: AweforkApi = {
     ready: async () => ({ ok: true }),
     sessions: async () => ({ sessions: [S1], lineage: {} }),
@@ -45,6 +46,7 @@ async function boot() {
     },
     abort: async (_backend, sessionId) => {
       aborts.push(sessionId);
+      if (abortGate) await abortGate;
     },
     respondInteraction: async () => {},
     renameSession: async () => {},
@@ -109,6 +111,9 @@ async function boot() {
     send: (event: AgentEvent) => onEnvelope?.({ backend: "opencode" as BackendId, event }),
     holdPrompt: (gate: Promise<void> | null) => {
       promptGate = gate;
+    },
+    holdAbort: (gate: Promise<void> | null) => {
+      abortGate = gate;
     },
   };
 }
@@ -181,6 +186,17 @@ describe("composer queue", () => {
     expect(h.prompts).toEqual(["第二句"]);
     expect(h.state.queuedPromptCount("opencode", "s1")).toBe(1);
 
+    // A duplicate tail from the old run must not settle the queued prompt
+    // before that prompt has been acknowledged by its own start frame.
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["第二句"]);
+    expect(h.state.queuedPromptCount("opencode", "s1")).toBe(1);
+
+    // A drained prompt gets its own start acknowledgement before its idle;
+    // this is the boundary that distinguishes its completion from a late idle
+    // belonging to the run that released it.
+    startRun(h);
     idle(h);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(h.prompts).toEqual(["第二句", "第三句"]);
@@ -248,11 +264,49 @@ describe("interrupt and send", () => {
     // The interrupt went out now; the queued prompt still waits its turn.
     expect(h.prompts).toEqual(["插队的"]);
     expect(h.state.queuedPromptCount("opencode", "s1")).toBe(1);
+
+    // The interrupted run's delayed idle cannot settle the replacement and
+    // release the queue before its own start acknowledgement.
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["插队的"]);
+    expect(h.state.queuedPromptCount("opencode", "s1")).toBe(1);
+
+    startRun(h);
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["插队的", "排队的"]);
+  });
+
+  it("does not drain queued prompts when the old run idles during the abort request", async () => {
+    const h = await boot();
+    startRun(h);
+    await h.state.sendPanePrompt("排队的");
+    let resolveAbort!: () => void;
+    h.holdAbort(new Promise<void>((resolve) => (resolveAbort = resolve)));
+
+    const interrupting = h.state.interruptPanePrompt("替换它");
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.prompts).toEqual([]);
+    expect(h.state.queuedPromptCount("opencode", "s1")).toBe(1);
+
+    resolveAbort();
+    await interrupting;
+
+    expect(h.prompts).toEqual(["替换它"]);
+    expect(h.state.queuedPromptCount("opencode", "s1")).toBe(1);
+    startRun(h);
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["替换它", "排队的"]);
   });
 
   it("leaves the run alone when the abort is refused", async () => {
     const h = await boot();
     startRun(h);
+    await h.state.sendPanePrompt("旧回合结束后再发");
     const api = (globalThis as unknown as { window: { awefork: AweforkApi } }).window.awefork;
     api.abort = async () => {
       throw new Error("abort refused");
@@ -264,6 +318,10 @@ describe("interrupt and send", () => {
     expect(h.store.actionError).toContain("abort refused");
     // The run is still the user's; nothing was silently dropped.
     expect(h.store.running.s1).toBe(true);
+
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["旧回合结束后再发"]);
   });
 
   it("sends immediately when nothing is running", async () => {
@@ -275,6 +333,27 @@ describe("interrupt and send", () => {
 });
 
 describe("queue lifecycle", () => {
+  it("does not let a trailing server error drain the next queued prompt", async () => {
+    const h = await boot();
+    startRun(h);
+    await h.state.sendPanePrompt("第一条排队");
+    await h.state.sendPanePrompt("第二条排队");
+
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["第一条排队"]);
+
+    h.send({ type: "server.error", sessionId: "s1", message: "旧回合的迟到错误" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["第一条排队"]);
+    expect(h.state.queuedPromptCount("opencode", "s1")).toBe(1);
+
+    startRun(h);
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["第一条排队", "第二条排队"]);
+  });
+
   it("keeps a queued prompt's captured text and model", async () => {
     const h = await boot();
     startRun(h);

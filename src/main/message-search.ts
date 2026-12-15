@@ -212,7 +212,11 @@ export function createMessageSearcher(
       // with no exclusions, bodies past the 60th matched session can never
       // add a hit. Exclusion scans keep fetching everything: a veto is only
       // knowable from the body itself.
-      const verdicts = new Array<Verdict | undefined>(capped.length);
+      const verdicts = new Array<Verdict | null | undefined>(capped.length);
+      // Fetch failures park a "readable-but-unavailable" verdict so the decided
+      // prefix still advances: without this, one unreadable session near the
+      // head stalls `frontier` and the scan loses its early exit — measured
+      // 1000 fetches instead of ~67 for a quota already filled.
       let cursor = 0;
       let frontier = 0;
       let prefixMatched = 0;
@@ -223,8 +227,7 @@ export function createMessageSearcher(
           const target = capped[index];
           if (target === undefined) continue;
           const rows = await rowsFor(adapter, target);
-          if (rows === null) continue;
-          verdicts[index] = matchSession(rows, request);
+          verdicts[index] = rows === null ? null : matchSession(rows, request);
           // Advance the decided prefix; its matched count gates the stop.
           while (verdicts[frontier] !== undefined) {
             if (verdicts[frontier]?.matched) prefixMatched++;
@@ -245,6 +248,11 @@ export function createMessageSearcher(
         const verdict = verdicts[index];
         const target = capped[index];
         if (verdict === undefined || target === undefined) continue;
+        if (verdict === null) {
+          // Unreadable counts as scanned (we tried) but contributes nothing.
+          scanned++;
+          continue;
+        }
         scanned++;
         if (verdict.excluded) {
           excludedSessionIds.push(target.id);

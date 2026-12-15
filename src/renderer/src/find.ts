@@ -13,9 +13,14 @@
  *
  * markdown-view walks the same chunks to render `mark.pf-hit` spans, so the
  * counter and the DOM agree by construction; the GUI test pins that parity.
+ *
+ * Parse cache: countMessageMatches re-parses every message on every keystroke
+ * (O(branch × reply) per character typed). Message row objects stay stable
+ * between query changes, so a WeakMap reuses parsed blocks without an
+ * eviction policy or hash collisions; replaced rows are collected naturally.
  */
 
-import { type Turn, turnMessageRange } from "../../shared/turns";
+import type { Turn } from "../../shared/turns";
 import { downgradeUserBlocks, type MdBlock, type MdInline, parseMarkdown } from "./markdown";
 
 /** Minimal message surface the find walk reads. */
@@ -129,8 +134,8 @@ function countBlocks(blocks: readonly MdBlock[], re: RegExp): number {
  *  thinking folds, which the pane cannot scroll a highlight onto. */
 export function countMessageMatches(message: FindMessage, re: RegExp | null): number {
   if (!re || message.text.trim() === "") return 0;
-  const blocks = parseMarkdown(message.text);
-  return countBlocks(message.role === "user" ? downgradeUserBlocks(blocks) : blocks, re);
+  const blocks = parseForCount(message);
+  return blocks ? countBlocks(blocks, re) : 0;
 }
 
 /**
@@ -167,15 +172,58 @@ export function countTurnMatches(
   turns: Turn[],
   re: RegExp | null,
 ): number[] {
-  return turns.map((turn) => {
-    if (!turn.messageId) return 0;
-    const range = turnMessageRange(messages, turn.messageId);
-    if (!range) return 0;
+  if (!re) return turns.map(() => 0);
+  // Index message ids once. turnMessageRange used to find each user row from
+  // the top of the whole message list (O(turns × messages)) on every keypress.
+  const messageIndex = new Map<string, number>();
+  for (const [index, message] of messages.entries()) messageIndex.set(message.id, index);
+  const counts = new Array<number>(turns.length).fill(0);
+  const starts = turns.map((turn) =>
+    turn.messageId ? messageIndex.get(turn.messageId) : undefined,
+  );
+  const ends = new Array<number>(turns.length).fill(messages.length);
+  let nextStart = messages.length;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    ends[i] = nextStart;
+    const start = starts[i];
+    if (start !== undefined) nextStart = start;
+  }
+  for (let turnIndex = 0; turnIndex < turns.length; turnIndex += 1) {
+    const turn = turns[turnIndex];
+    if (!turn?.messageId) continue;
+    const start = starts[turnIndex];
+    if (start === undefined) continue;
+    const end = ends[turnIndex] ?? messages.length;
     let count = 0;
-    for (let i = range.start; i < range.end; i += 1) {
+    for (let i = start; i < end; i += 1) {
       const message = messages[i];
       if (message) count += countMessageMatches(message, re);
     }
-    return count;
-  });
+    counts[turnIndex] = count;
+  }
+  return counts;
+}
+
+// ── parse cache ──────────────────────────────────────────────────────
+
+interface ParsedEntry {
+  text: string;
+  role: string;
+  /** role-aware downgraded blocks — the exact input to countBlocks */
+  blocks: MdBlock[];
+}
+
+// Message row objects are stable between find-query changes and replaced on
+// reload/stream updates. A WeakMap is both exact (no sampled-hash collisions)
+// and self-cleaning when rows are replaced or evicted from session state.
+const parsedMessages = new WeakMap<object, ParsedEntry>();
+
+function parseForCount(message: FindMessage): MdBlock[] | null {
+  if (message.text.trim() === "") return null;
+  const cached = parsedMessages.get(message);
+  if (cached?.text === message.text && cached.role === message.role) return cached.blocks;
+  const blocks = parseMarkdown(message.text);
+  const downgraded = message.role === "user" ? downgradeUserBlocks(blocks) : blocks;
+  parsedMessages.set(message, { text: message.text, role: message.role, blocks: downgraded });
+  return downgraded;
 }

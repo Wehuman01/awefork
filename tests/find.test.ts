@@ -157,4 +157,14 @@ describe("locateMessageMatch", () => {
     expect(locateMessageMatch(messages, 0, null)).toBeNull();
     expect(locateMessageMatch(messages, -1, findTermRegex("x"))).toBeNull();
   });
+
+  it("keeps row ordinals in source order across inline and fenced code", () => {
+    const source = "hit before\n\n```ts\nhit in code\n```\n\nafter hit";
+    const row = { ...message("mixed", "assistant", source), id: "mixed" };
+    const matcher = findTermRegex("hit");
+    expect(countMessageMatches(row, matcher)).toBe(3);
+    expect(locateMessageMatch([row], 0, matcher)).toEqual({ rowIndex: 0, markIndex: 0 });
+    expect(locateMessageMatch([row], 1, matcher)).toEqual({ rowIndex: 0, markIndex: 1 });
+    expect(locateMessageMatch([row], 2, matcher)).toEqual({ rowIndex: 0, markIndex: 2 });
+  });
 });
