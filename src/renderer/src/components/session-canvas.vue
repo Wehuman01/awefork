@@ -1289,18 +1289,33 @@ function onMouseDown(event: MouseEvent): void {
 function onWheel(event: WheelEvent): void {
   const rect = viewportEl.value?.getBoundingClientRect();
   if (!rect) return;
+  // Horizontal-only wheel (tilt wheel, sideways trackpad swipe) is not a zoom
+  // gesture anywhere in the app; feeding it to zoomAt only read as zoom-out
+  // jitter. Vertical wheel and pinch are the zoom surfaces.
+  if (event.deltaY === 0) return;
   const target = event.target as HTMLElement | null;
   // Text editing owns its own wheel input even when the textarea has not yet
   // overflowed. In particular, don't preventDefault before returning: that
   // used to make long draft text impossible to scroll.
   if (!event.ctrlKey && target?.closest("textarea, input, [contenteditable='true']")) return;
-  // A scrollable surface under the cursor (a scrolled card) consumes the wheel
-  // first: zooming while the user is reading a long
-  // draft turns every scroll into a surprise re-frame. Only when nothing can
-  // scroll does the wheel zoom the canvas.
-  for (let el: HTMLElement | null = target; el && el !== viewportEl.value; el = el.parentElement) {
-    const scrollable = el.scrollHeight > el.clientHeight + 1;
-    if (scrollable && el.tagName !== "CANVAS") {
+  // A REAL scroll container under the cursor consumes the plain wheel while it
+  // has room to scroll in the event's direction (the draft textarea mid-read).
+  // "Real" means an auto/scroll overflow: decorative clamps — the card
+  // preview's line clamp, the title's ellipsis, the zero-size .world, the
+  // minimap shell — also report scrollHeight > clientHeight, but the browser
+  // can never wheel-scroll them, so letting them consume permanently ate one
+  // wheel direction across the whole canvas and zoom only worked toward one
+  // end. Pinch (ctrlKey) always zooms the canvas, matching Figma.
+  if (!event.ctrlKey) {
+    for (
+      let el: HTMLElement | null = target;
+      el && el !== viewportEl.value;
+      el = el.parentElement
+    ) {
+      if (el.tagName === "CANVAS") continue;
+      const overflowY = getComputedStyle(el).overflowY;
+      if (overflowY !== "auto" && overflowY !== "scroll") continue;
+      if (el.scrollHeight <= el.clientHeight + 1) continue;
       const atTop = el.scrollTop <= 0;
       const atBottom = el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
       const goingDown = event.deltaY > 0;
