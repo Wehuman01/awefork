@@ -1653,6 +1653,12 @@ try {
   await cdp.evaluate(fillTextarea(".draft textarea", ""));
   await cdp.evaluate(`document.querySelector(".draft textarea")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
 
+  // 10. A right-pane draft belongs to its session, not to the mounted input:
+  //     entering a comparison unmounts the composer, and leaving the
+  //     comparison must hand the draft back. Typed before the compare opens.
+  const parkedPaneDraft = `right-pane draft kept across compare-${Date.now()}`;
+  await cdp.evaluate(fillTextarea(".chat-input textarea", parkedPaneDraft));
+
   // Open a real same-project comparison through the sidebar's context menu.
   await cdp.evaluate(`(() => {
     const groups = new Map();
@@ -1725,6 +1731,45 @@ try {
     }
   }, 30_000, "compare sends settle without spending newer edits");
   check("compare send receipt preserves later text and attachments", true);
+
+  // Leaving the comparison remounts the right-pane composer on the session
+  // that was selected all along: the draft typed before must come back whole.
+  await cdp.evaluate(`document.querySelector(".cmp-head button:last-child")?.click()`);
+  await retry(async () => {
+    const value = await cdp.evaluate(`document.querySelector(".chat-input textarea")?.value ?? null`);
+    if (value !== parkedPaneDraft) {
+      throw new Error(`right-pane draft lost across the comparison: ${JSON.stringify(value)}`);
+    }
+  }, 5000, "right-pane draft restored after the comparison");
+  check("a right-pane draft survives entering and leaving a comparison", true);
+
+  // 11. The find bar's marks belong to the message list. The composer's
+  //     preview shares the renderer, so a query naming only the unsent draft
+  //     must light nothing up: the counter says no match, and so does the DOM.
+  const draftOnlyTerm = `draft-only-${Date.now()}`;
+  await cdp.evaluate(fillTextarea(".chat-input textarea", draftOnlyTerm));
+  await cdp.evaluate(`document.querySelector(".chat-input .preview")?.click()`);
+  await retry(() => cdp.evaluate(`Boolean(document.querySelector(".chat-input-preview"))`), 5000, "composer preview on");
+  await retry(() => cdp.evaluate(`document.querySelector(".ctx-nav .nav-btn")?.click()`), 5000, "open the find bar");
+  await retry(() => cdp.evaluate(fillInput(".pf-bar input", draftOnlyTerm)), 5000, "type the draft-only query");
+  const previewMarks = await retry(async () => {
+    const scope = await cdp.evaluate(`({
+      preview: document.querySelectorAll(".chat-input-preview mark.pf-hit").length,
+      previewText: document.querySelector(".chat-input-preview")?.textContent ?? "",
+      count: document.querySelector(".pf-bar .pf-count")?.textContent ?? "",
+    })`);
+    // Wait for the preview to carry the term at all, so an empty check cannot pass by racing.
+    if (!scope.previewText.includes(draftOnlyTerm)) throw new Error(`preview not rendered: ${JSON.stringify(scope)}`);
+    return scope;
+  }, 5000, "composer preview rendered");
+  check(
+    "find marks stay out of the composer's preview",
+    previewMarks.preview === 0,
+    JSON.stringify(previewMarks),
+  );
+  await cdp.evaluate(`document.querySelector(".pf-close")?.click()`);
+  await cdp.evaluate(`document.querySelector(".chat-input .preview")?.click()`);
+  await cdp.evaluate(fillTextarea(".chat-input textarea", ""));
 
 } catch (error) {
   failures += 1;

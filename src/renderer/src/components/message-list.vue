@@ -144,7 +144,7 @@ import type { LivePart, ReadonlyChatMessage } from "../state";
 import { store } from "../state";
 import { hasReadableThought, thoughtSummary } from "../thought";
 import { toolSummary } from "../tool-summary";
-import { MarkdownView } from "./markdown-view";
+import { MarkdownView, providePaneFindScope } from "./markdown-view";
 
 const props = defineProps<{
   session: SessionSummary | null;
@@ -171,6 +171,9 @@ const props = defineProps<{
 function markIndex(index: number): number {
   return props.currentMarkRow === index ? (props.currentMarkInRow ?? -1) : -1;
 }
+
+// The pane's find marks belong to these rows and nowhere else.
+providePaneFindScope();
 
 /** A failed reply row offers its own retry jump; the host opens the draft. */
 const emit = defineEmits<{ retry: [] }>();

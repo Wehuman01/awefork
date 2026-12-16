@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AweforkApi } from "../src/shared/awefork-api";
 import type { BackendEventEnvelope, BackendId } from "../src/shared/backend";
 import type { TurnNode } from "../src/shared/canvas-graph";
+import { buildTurns } from "../src/shared/turns";
 import type {
   ChatMessage,
   ModelChoice,
@@ -328,6 +329,21 @@ describe("retry drafts", () => {
     h.state.retryNode(TIP);
 
     expect(h.store.draft?.text).toBe("我正在调整的草稿");
+  });
+
+  it("brings the pane retry's turn into view and focuses its draft", async () => {
+    const h = await readyForRetry();
+    const last = buildTurns("s1", h.store.messagesBySession.s1 ?? []).at(-1);
+    if (!last) throw new Error("no turns loaded");
+
+    // The pane's retry button can sit on a turn the canvas has panned away
+    // from: without the hand-off the draft opened off-screen and focus stayed
+    // on the button, so the click read as ignored.
+    h.state.retryTurn(last);
+
+    expect(h.store.draft?.text).toBe("问题");
+    expect(h.store.turnJumpRequest?.nodeId).toBe("s1:u3");
+    expect(h.store.draftFocusRequest?.nodeId).toBe("s1:u3");
   });
 
   it("does not let late attachment recovery replace user-added attachments", async () => {

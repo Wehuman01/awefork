@@ -8,7 +8,16 @@
  * chat-pane reading of a hard-wrapped model reply.
  */
 
-import { defineComponent, h, ref, type VNode, type VNodeChild } from "vue";
+import {
+  defineComponent,
+  h,
+  type InjectionKey,
+  inject,
+  provide,
+  ref,
+  type VNode,
+  type VNodeChild,
+} from "vue";
 import { isLocalPath } from "../../../shared/local-path";
 import { splitOnTerm, type TextSeg } from "../find";
 import { t } from "../i18n";
@@ -43,9 +52,8 @@ function openLink(event: MouseEvent, href: string): void {
 /** The pane's active find terms. Set by branch-context's find bar; null =
  *  no find active, every chunk renders whole. REACTIVE: the render walks
  *  read `.value` inside MarkdownView's render function, so a matcher change
- *  invalidates every rendered markdown surface — a plain module variable
- *  would set nothing off and the marks would never appear (the pane's props
- *  did not change). */
+ *  invalidates every message row — a plain module variable would set nothing
+ *  off and the marks would never appear (the pane's props did not change). */
 const findMatcher = ref<RegExp | null>(null);
 /** Set by MarkdownView's render: the row-relative mark index to flag as the
  *  CURRENT hit. Per-instance by construction — one instance renders one
@@ -53,6 +61,24 @@ const findMatcher = ref<RegExp | null>(null);
 let findCurrentOrdinal = -1;
 /** Marks rendered so far in this walk; reset per MarkdownView render. */
 let markOrdinal = 0;
+
+/**
+ * Only a message list's markdown marks with the find terms: its counter walks
+ * the pane's message rows, and every other MarkdownView sharing the pane — the
+ * composer's preview above all, a comparison cell, the file preview — would
+ * light up hits the counter never promised.
+ */
+const FIND_SCOPE: InjectionKey<true> = Symbol("paneFindScope");
+export function providePaneFindScope(): void {
+  provide(FIND_SCOPE, true);
+}
+
+/**
+ * The matcher THIS render marks with — the pane's find terms inside a message
+ * list, null anywhere else. Per-render state like the ordinals above: every
+ * MarkdownView walk sets it first and reads nothing else.
+ */
+let renderMatcher: RegExp | null = null;
 
 /** The find bar calls this on every query/state change before the next paint. */
 export function setPaneFind(matcher: RegExp | null): void {
@@ -104,7 +130,7 @@ function breakNodes(segs: TextSeg[]): VNodeChild[] {
  * through codeCurrentIndex at render time.
  */
 function countSegHits(text: string): number {
-  const re = findMatcher.value;
+  const re = renderMatcher;
   if (!re || text === "") return 0;
   let count = 0;
   for (const match of text.matchAll(re)) {
@@ -118,12 +144,10 @@ function renderInline(nodes: readonly MdInline[]): VNodeChild[] {
   for (const node of nodes) {
     switch (node.kind) {
       case "text":
-        out.push(...breakNodes(splitOnTerm(node.text, findMatcher.value)));
+        out.push(...breakNodes(splitOnTerm(node.text, renderMatcher)));
         break;
       case "code":
-        out.push(
-          h("code", { class: "md-code" }, segNodes(splitOnTerm(node.text, findMatcher.value))),
-        );
+        out.push(h("code", { class: "md-code" }, segNodes(splitOnTerm(node.text, renderMatcher))));
         break;
       case "math":
         out.push(
@@ -187,7 +211,7 @@ function renderBlock(block: MdBlock): VNode {
       const vnode = h(CodeBlock, {
         lang: block.lang,
         code: block.code,
-        segs: splitOnTerm(block.code, findMatcher.value),
+        segs: splitOnTerm(block.code, renderMatcher),
         currentMarkIndex,
       });
       // CodeBlock renders marks in its own component, so advance this walk's
@@ -245,12 +269,16 @@ export const MarkdownView = defineComponent({
     currentMarkIndex: { type: Number, default: -1 },
   },
   setup(props) {
+    const inFindScope = inject(FIND_SCOPE, false);
     // Re-parsing per render is O(reply length) with a tiny constant — fine
     // even for every streamed frame of a long reply. Reading findMatcher
-    // inside the walk ties every rendered surface to the find bar: a query
-    // change re-marks them all in the same patch pass.
+    // inside the walk ties every message row to the find bar: a query change
+    // re-marks them all in the same patch pass.
     return () => {
       const blocks = parseMarkdown(props.source);
+      // Outside a message list nothing marks, so the find terms are not even
+      // read: a query change no longer re-renders the surfaces it cannot touch.
+      renderMatcher = inFindScope ? findMatcher.value : null;
       findCurrentOrdinal = props.currentMarkIndex;
       markOrdinal = 0;
       const tree = h(

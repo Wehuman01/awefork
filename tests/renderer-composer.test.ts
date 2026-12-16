@@ -467,6 +467,25 @@ describe("explicit prompt targets", () => {
     expect(await h.mod.abortRunFor("opencode", "s2")).toBeNull();
     expect(h.api.abort).toHaveBeenCalledWith("opencode", "s2");
   });
+
+  it("closes the comparison when the open project or backend changes", async () => {
+    const h = await bootState({ includeSecond: true });
+    await h.mod.selectSession("s1");
+    await h.mod.enterCompare("s1", "s2");
+
+    // An empty directory selects no session, so nothing else would close the
+    // lens: its composer kept offering a send to the previous project's pair.
+    await h.mod.switchDirectory("/demo/empty");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.store.compare).toBeNull();
+    expect(await h.mod.sendComparePrompt(["s1", "s2"], "还有人在吗", {})).toEqual([]);
+
+    await h.mod.selectSession("s1");
+    await h.mod.enterCompare("s1", "s2");
+    await h.switchBackend("codex");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.store.compare).toBeNull();
+  });
 });
 
 describe("pane composer follows the selected session", () => {

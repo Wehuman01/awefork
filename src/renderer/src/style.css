@@ -5407,6 +5407,39 @@ code.md-code {
   padding: 6px 18px;
 }
 
+/* A queued prompt the backend refused holds the queue here: which one, why,
+   and the two ways out beside it. */
+.queue-failure {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  color: var(--danger-deep);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.queue-failure-text {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.queue-failure button {
+  padding: 2px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--card);
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
 /* ── command palette ───────────────────────────────────────────────── */
 
 .palette-backdrop {

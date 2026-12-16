@@ -2697,6 +2697,17 @@ export function exitCompare(): void {
   restoreContextAfterCompare();
 }
 
+// A comparison is a lens on ONE project of ONE backend, but only selectSession
+// used to close it. The navigations that leave the workbench without one — an
+// empty directory, the first boot of another backend — kept the lens (and its
+// composer) aimed at the previous project's sessions under the new header.
+watch(
+  () => [state.activeBackend, state.selectedDirectory],
+  () => {
+    if (state.compare) exitCompare();
+  },
+);
+
 /** Compare a branch with the original it forked from — the ⇄ button's move. */
 export function compareWithParent(sessionId: string): void {
   const parent = state.lineage[sessionId]?.parentId;
@@ -5101,6 +5112,14 @@ export function retryTurn(turn: Turn): void {
     model: turn.model,
     attachments: [],
   });
+  // Same hand-off as the canvas retry chip: the failed turn usually sits
+  // outside the viewport, so bring it into view before focusing the draft
+  // that just opened on it. An inherited-prefix turn has no card of its own —
+  // nothing to center on, and a jump for it would never resolve.
+  if (turnGraph.value.nodes.some((node) => node.id === nodeId)) {
+    state.turnJumpRequest = { nodeId, nonce: Date.now() };
+  }
+  state.draftFocusRequest = { nodeId, nonce: Date.now() };
   void restoreDraftAttachments(state.activeBackend, state.draft, turn.sessionId, turn.messageId);
 }
 
@@ -5999,7 +6018,8 @@ let localRowSeq = 0;
  * Show a sent prompt immediately; the next server refresh replaces it with
  * the real message row. `model` seeds the canvas card's model chip so the
  * chosen model shows before the server rows arrive; attachment names render
- * as chips on the user row.
+ * as chips on the user row. Returns the local row's id, so a refused send can
+ * take the row back out.
  */
 function appendLocalMessage(
   sessionId: string,
@@ -6007,14 +6027,15 @@ function appendLocalMessage(
   model: ModelChoice | null = null,
   attachments: PromptAttachment[] = [],
   backend: BackendId = state.activeBackend,
-): void {
+): string {
   // A resend supersedes the previous watch before prompt() has acknowledged it.
   stopWatch(backend, sessionId);
   messageLoads.invalidate(backend, sessionId);
+  const localId = `local_${Date.now()}_${localRowSeq++}`;
   state.messagesBySession[sessionId] = [
     ...(state.messagesBySession[sessionId] ?? []),
     {
-      id: `local_${Date.now()}_${localRowSeq++}`,
+      id: localId,
       role: "user",
       text,
       thinking: "",
@@ -6030,6 +6051,14 @@ function appendLocalMessage(
       error: null,
     },
   ];
+  return localId;
+}
+
+/** Take the optimistic row back out: the send it announced never happened. */
+function dropLocalMessage(sessionId: string, localId: string): void {
+  const rows = state.messagesBySession[sessionId];
+  if (!rows?.some((message) => message.id === localId)) return;
+  state.messagesBySession[sessionId] = rows.filter((message) => message.id !== localId);
 }
 
 /**
@@ -6066,7 +6095,8 @@ interface QueuedPrompt {
   text: string;
   model: ModelChoice | null;
   attachments: PromptAttachment[];
-  /** Set when the backend refused this prompt on drain; the queue keeps it. */
+  /** Set when the backend refused this prompt on drain: it stays at the front,
+   *  holding the queue, until the user retries or drops it. */
   failed?: string;
 }
 
@@ -6083,6 +6113,14 @@ export function queuedPromptCount(backend: BackendId, sessionId: string): number
   return queuedPromptsFor(backend, sessionId).length;
 }
 
+/** Replace a session's queue; an empty list removes its entry. */
+function setQueuedPrompts(backend: BackendId, sessionId: string, queue: QueuedPrompt[]): void {
+  const key = streamKey(backend, sessionId);
+  const { [key]: _replaced, ...kept } = state.queuedPrompts;
+  void _replaced;
+  state.queuedPrompts = queue.length > 0 ? { ...kept, [key]: queue } : kept;
+}
+
 /**
  * Take the next queued prompt for a session and send it, if any. Called after
  * a run settles: the queue drains one prompt at a time, each one starting only
@@ -6090,34 +6128,58 @@ export function queuedPromptCount(backend: BackendId, sessionId: string): number
  * concurrent turns for one session.
  */
 function drainQueuedPrompt(backend: BackendId, sessionId: string): void {
-  const key = streamKey(backend, sessionId);
-  const queue = state.queuedPrompts[key];
-  const next = queue?.[0];
-  if (!next) return;
-  const rest = queue.slice(1);
-  if (rest.length === 0) {
-    const { [key]: _drained, ...kept } = state.queuedPrompts;
-    void _drained;
-    state.queuedPrompts = kept;
-  } else {
-    state.queuedPrompts = { ...state.queuedPrompts, [key]: rest };
-  }
+  const queue = state.queuedPrompts[streamKey(backend, sessionId)] ?? [];
+  const next = queue[0];
+  // A prompt the backend refused holds the queue until the user retries or
+  // drops it (retryQueuedPrompt / dropQueuedPrompt): no later ending may fire
+  // it again on its own, and the prompts behind it keep their order.
+  if (!next || next.failed !== undefined) return;
+  setQueuedPrompts(backend, sessionId, queue.slice(1));
   // sendNow, not sendPromptToBackend: this prompt was already admitted to the
   // queue, and re-entering the queue check would loop forever.
   void sendNow(backend, sessionId, next.text, next.model, next.attachments).then((result) => {
-    // The backend refused this prompt outright (no run started). Re-queue it
-    // at the FRONT marked failed — the user can clear or retry it — instead
-    // of silently dropping it. The rest of the queue waits: firing the next
-    // prompt into a backend that just refused the previous one is a guess.
+    // The backend refused this prompt outright (no run started). Put it back
+    // at the FRONT marked failed — the composer offers a retry or a removal —
+    // instead of silently dropping it. The rest of the queue waits: firing the
+    // next prompt into a backend that just refused the previous one is a guess.
     if (result.error !== null) {
-      const current = state.queuedPrompts[key] ?? [];
-      state.queuedPrompts = {
-        ...state.queuedPrompts,
-        [key]: [{ ...next, failed: result.error }, ...current],
-      };
+      setQueuedPrompts(backend, sessionId, [
+        { ...next, failed: result.error },
+        ...queuedPromptsFor(backend, sessionId),
+      ]);
       if (backend === state.activeBackend) state.actionError = result.error;
     }
   });
+}
+
+/** The refused prompt holding a session's queue (its text trimmed for
+ *  display) with the backend's reason; null = nothing is holding it. */
+export function queuedPromptFailure(
+  backend: BackendId,
+  sessionId: string,
+): { text: string; error: string } | null {
+  const head = state.queuedPrompts[streamKey(backend, sessionId)]?.[0];
+  return head?.failed === undefined ? null : { text: truncate(head.text), error: head.failed };
+}
+
+/** Send the refused prompt again; with a run in flight it waits for that run's ending. */
+export function retryQueuedPrompt(backend: BackendId, sessionId: string): void {
+  const queue = state.queuedPrompts[streamKey(backend, sessionId)] ?? [];
+  const head = queue[0];
+  if (head?.failed === undefined) return;
+  const { failed: _refusal, ...again } = head;
+  void _refusal;
+  setQueuedPrompts(backend, sessionId, [again, ...queue.slice(1)]);
+  state.actionError = null;
+  if (!isRunningObserved(backend, sessionId)) drainQueuedPrompt(backend, sessionId);
+}
+
+/** Drop the refused prompt; the queue continues with the prompt after it. */
+export function dropQueuedPrompt(backend: BackendId, sessionId: string): void {
+  const queue = state.queuedPrompts[streamKey(backend, sessionId)] ?? [];
+  if (queue[0]?.failed === undefined) return;
+  setQueuedPrompts(backend, sessionId, queue.slice(1));
+  if (!isRunningObserved(backend, sessionId)) drainQueuedPrompt(backend, sessionId);
 }
 
 /** Drop a session's whole queue (delete, abort-and-clear, backend reset). */
@@ -6149,9 +6211,10 @@ async function sendNow(
   beginLocalOverviewRun(backend, sessionId);
   setRunning(backend, sessionId, true);
   const sentAt = Date.now();
-  if (backend === state.activeBackend) {
-    appendLocalMessage(sessionId, text, model, attachments, backend);
-  }
+  const localRowId =
+    backend === state.activeBackend
+      ? appendLocalMessage(sessionId, text, model, attachments, backend)
+      : null;
   // A chip's preview needs the bytes somewhere: backends that drop them have
   // nothing to answer with later, so keep this send's copy for the overlay.
   rememberSentAttachments(backend, sessionId, attachments);
@@ -6173,6 +6236,10 @@ async function sendNow(
     return { sessionId, error: null };
   } catch (error) {
     settleRun(backend, sessionId, "aborted");
+    // The prompt never went out, so its optimistic row must not linger as a
+    // sent message with no reply and no failure mark — the text is back with
+    // the composer, or parked in the queue as the refused head.
+    if (localRowId !== null) dropLocalMessage(sessionId, localRowId);
     return { sessionId, error: error instanceof Error ? error.message : String(error) };
   } finally {
     clearTimeout(ackTimer);

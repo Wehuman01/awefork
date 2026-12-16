@@ -408,10 +408,13 @@
         :context="paneContextUsage"
         :can-compress="store.capabilities.compress"
         :session-id="store.selectedId"
+        :queue-failure="queueFailure"
         :send-parallel="settings.labs.parallelModels ? sendParallel : undefined"
         :send="send"
         :interrupt="interrupt"
         @abort="abort"
+        @retry-queued="retryQueued"
+        @drop-queued="dropQueued"
         @set-model="onSetModel"
         @toggle-favorite="toggleFavoriteModel"
         @compress="compress"
@@ -448,6 +451,7 @@ import {
   composerModelFor,
   compressSession,
   digestGroupForSession,
+  dropQueuedPrompt,
   enterCompare,
   exitCompare,
   exportBranchMarkdown,
@@ -463,8 +467,10 @@ import {
   parallelGroupForSession,
   parallelRoundOwner,
   queuedPromptCount,
+  queuedPromptFailure,
   resummarizeDigest,
   retryParallelTarget,
+  retryQueuedPrompt,
   retryTurn,
   searchQuery,
   selectedSession,
@@ -619,19 +625,14 @@ const findMarkRow = computed(() => findMarkPlacement.value?.rowIndex ?? -1);
 const findMarkInRow = computed(() => findMarkPlacement.value?.markIndex ?? -1);
 
 /**
- * Push the matcher into markdown-view before it paints. Compare mode clears
- * the matcher — cmp cells share the renderer, and a stale query would mark
- * their text too. The query itself is the SHARED canvas state (searchQuery):
- * the find bar and the canvas panel are two editors of one term set, so a
- * jump from the canvas keeps both views lit without this bar being open.
+ * Push the matcher into markdown-view before it paints. The query is the
+ * SHARED canvas state (searchQuery): the find bar and the canvas panel are two
+ * editors of one term set, so a jump from the canvas keeps both views lit
+ * without this bar being open. Only a message list's markdown marks with it
+ * (see markdown-view's find scope) — the comparison columns and the composer's
+ * preview share the renderer but never light up.
  */
-watch(
-  [findRegex, () => store.compare] as const,
-  ([regex, compare]) => {
-    setPaneFind(compare ? null : regex);
-  },
-  { immediate: true },
-);
+watch(findRegex, (regex) => setPaneFind(regex), { immediate: true });
 
 /** The pane renders the current hit's turn only when the pane's turn is that
  *  turn; a hit elsewhere needs selectTurn (via stepFind) first. */
@@ -1268,6 +1269,20 @@ const queuedCount = computed(() => {
   const id = store.selectedId;
   return id == null ? 0 : queuedPromptCount(store.activeBackend, id);
 });
+
+/** The refused prompt holding the selected session's queue, if any. */
+const queueFailure = computed(() => {
+  const id = store.selectedId;
+  return id == null ? null : queuedPromptFailure(store.activeBackend, id);
+});
+
+function retryQueued(): void {
+  if (store.selectedId) retryQueuedPrompt(store.activeBackend, store.selectedId);
+}
+
+function dropQueued(): void {
+  if (store.selectedId) dropQueuedPrompt(store.activeBackend, store.selectedId);
+}
 
 const turnMeta = computed(() => {
   const current = pane.value;

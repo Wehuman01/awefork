@@ -168,6 +168,19 @@
       <MarkdownView v-if="text.trim()" :source="text" user />
       <p v-else class="chat-input-preview-empty">{{ t("input.previewEmpty") }}</p>
     </div>
+    <!-- A queued prompt the backend refused parks the queue right here until
+         the user decides; nothing re-sends it on its own. -->
+    <div v-if="queueFailure" class="queue-failure" role="status">
+      <span class="queue-failure-text">{{
+        t("input.queueFailed", { text: queueFailure.text, error: queueFailure.error })
+      }}</span>
+      <button type="button" class="queue-retry" @click="emit('retry-queued')">
+        {{ t("input.queueRetry") }}
+      </button>
+      <button type="button" class="queue-drop" @click="emit('drop-queued')">
+        {{ t("input.queueDrop") }}
+      </button>
+    </div>
     <div class="chat-input-foot">
       <template v-if="!parallelMode">
       <ModelPicker
@@ -220,6 +233,24 @@
   </form>
 </template>
 
+<script lang="ts">
+import type { DraftAttachment } from "../attachments";
+
+interface PaneDraft {
+  text: string;
+  attachments: DraftAttachment[];
+  previewing: boolean;
+}
+
+/**
+ * Right-pane drafts belong to a backend/session, not to the mounted input: the
+ * composer unmounts whenever the pane shows a comparison or no session at all,
+ * and a map owned by the instance took every parked draft with it.
+ */
+const paneDrafts = new Map<string, PaneDraft>();
+const PANE_DRAFT_CAP = 32;
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
 import { ATTACHMENT_ACCEPT } from "../../../shared/attachment-kinds";
@@ -231,7 +262,7 @@ import type {
   PromptAttachment,
 } from "../../../shared/types";
 import { openLocalAttachmentPreview } from "../attachment-preview";
-import { type DraftAttachment, readAttachmentsBound, toPromptAttachments } from "../attachments";
+import { readAttachmentsBound, toPromptAttachments } from "../attachments";
 import type { ContextUsage } from "../context-usage";
 import { type ArrivingItem, splitArrivingItems } from "../drop-split";
 import { formatTokenCount } from "../format";
@@ -284,6 +315,8 @@ const props = withDefaults(
     canCompress?: boolean;
     /** The session this composer targets; null = the context has no session. */
     sessionId?: string | null;
+    /** The queued prompt the backend refused, holding this session's queue. */
+    queueFailure?: { text: string; error: string } | null;
   }>(),
   {
     allowAttachments: true,
@@ -295,10 +328,13 @@ const props = withDefaults(
     parallelSending: false,
     queuedCount: 0,
     sessionId: null,
+    queueFailure: null,
   },
 );
 const emit = defineEmits<{
   abort: [];
+  "retry-queued": [];
+  "drop-queued": [];
   "set-model": [model: ModelChoice | null];
   "toggle-favorite": [model: ModelChoice];
   compress: [];
@@ -321,12 +357,7 @@ const editingTarget = ref<number | null>(null);
 const summaryLength = ref<ParallelSummaryLength>("brief");
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** Right-pane drafts belong to a backend/session, not to the mounted input. */
-const paneDrafts = new Map<
-  string,
-  { text: string; attachments: DraftAttachment[]; previewing: boolean }
->();
-const PANE_DRAFT_CAP = 32;
+/** The parked drafts themselves live in the module-level `paneDrafts` map. */
 function composerKey(backend: BackendId, sessionId: string | null): string | null {
   return sessionId ? `${backend}:${sessionId}` : null;
 }
@@ -346,7 +377,9 @@ function changePendingAttachmentReads(key: string, delta: number): void {
   else delete next[key];
   pendingAttachmentReads.value = next;
 }
-let activeComposerKey = composerKey(props.backend, props.sessionId);
+// Null until the immediate watcher below runs: it must restore this target's
+// parked draft, not save the still-empty composer over it first.
+let activeComposerKey: string | null = null;
 function savePaneDraft(key: string | null): void {
   if (!key) return;
   if (text.value === "" && attachments.value.length === 0 && !previewing.value) {
@@ -885,6 +918,10 @@ async function submit(): Promise<void> {
     text.value = "";
     attachments.value = [];
     previewing.value = false;
+    // The composer may have unmounted while the send was in flight (the pane
+    // switched to a comparison): its watcher is gone, so the parked copy must
+    // be spent here too, or the sent text comes back as a draft.
+    savePaneDraft(sentTarget);
   }
 }
 
@@ -919,6 +956,7 @@ function interrupt(): void {
       text.value = "";
       attachments.value = [];
       previewing.value = false;
+      savePaneDraft(sentTarget);
     }
   })();
 }

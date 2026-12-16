@@ -231,6 +231,12 @@ export const dict: Record<string, { zh: string; en: string }> = {
     zh: "等这一轮跑完后自动发送",
     en: "Send this automatically when the current turn ends",
   },
+  "input.queueFailed": {
+    zh: "排队的「{text}」没能发出，后面的排队消息都在等它：{error}",
+    en: "Queued “{text}” was not sent — the prompts queued behind it are waiting: {error}",
+  },
+  "input.queueRetry": { zh: "重试", en: "Retry" },
+  "input.queueDrop": { zh: "移除并继续", en: "Remove & continue" },
   "input.interrupt": { zh: "打断并发送", en: "Interrupt & send" },
   "input.interruptTitle": {
     zh: "立刻停掉当前这一轮，改为发送这句",

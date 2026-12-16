@@ -392,3 +392,102 @@ describe("queue lifecycle", () => {
     expect(h.state.queuedPromptCount("opencode", "s1")).toBe(1);
   });
 });
+
+describe("a refused queued prompt", () => {
+  type Harness = Awaited<ReturnType<typeof boot>>;
+  const api = (): AweforkApi =>
+    (globalThis as unknown as { window: { awefork: AweforkApi } }).window.awefork;
+
+  /** A run in flight, B then C queued behind it; the run ends and the backend refuses B. */
+  async function refusedHead(): Promise<Harness> {
+    const h = await boot();
+    api().prompt = async (_backend, _sessionId, text) => {
+      h.prompts.push(text);
+      if (text === "B") throw new Error("B refused");
+    };
+    startRun(h);
+    await h.state.sendPanePrompt("B");
+    await h.state.sendPanePrompt("C");
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["B"]);
+    expect(h.state.queuedPromptFailure("opencode", "s1")).toEqual({
+      text: "B",
+      error: "B refused",
+    });
+    return h;
+  }
+
+  it("waits for the user instead of re-sending on a later ending", async () => {
+    const h = await refusedHead();
+
+    // Nothing is running, so a new prompt goes out at once — but its ending
+    // must not fire the refused one again behind the user's back.
+    await h.state.sendPanePrompt("D");
+    startRun(h);
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.prompts).toEqual(["B", "D"]);
+    expect(h.state.queuedPromptCount("opencode", "s1")).toBe(2);
+  });
+
+  it("sends it again on retry, then continues with the rest", async () => {
+    const h = await refusedHead();
+    api().prompt = async (_backend, _sessionId, text) => {
+      h.prompts.push(text);
+    };
+
+    h.state.retryQueuedPrompt("opencode", "s1");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.prompts).toEqual(["B", "B"]);
+    expect(h.state.queuedPromptFailure("opencode", "s1")).toBeNull();
+
+    startRun(h);
+    idle(h);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.prompts).toEqual(["B", "B", "C"]);
+  });
+
+  it("keeps it when the retry is refused again", async () => {
+    const h = await refusedHead();
+
+    h.state.retryQueuedPrompt("opencode", "s1");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.prompts).toEqual(["B", "B"]);
+    expect(h.state.queuedPromptFailure("opencode", "s1")).toEqual({
+      text: "B",
+      error: "B refused",
+    });
+    expect(h.state.queuedPromptCount("opencode", "s1")).toBe(2);
+  });
+
+  it("continues with the next prompt once it is dropped", async () => {
+    const h = await refusedHead();
+    api().prompt = async (_backend, _sessionId, text) => {
+      h.prompts.push(text);
+    };
+
+    h.state.dropQueuedPrompt("opencode", "s1");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.prompts).toEqual(["B", "C"]);
+    expect(h.state.queuedPromptCount("opencode", "s1")).toBe(0);
+  });
+
+  it("takes the optimistic row back when a prompt is refused", async () => {
+    const h = await boot();
+    api().prompt = async () => {
+      throw new Error("offline");
+    };
+
+    expect(await h.state.sendPanePrompt("被拒的消息")).toBe(false);
+
+    // Left in place, the row read as a sent message that never got a reply
+    // and never showed a failure mark — while the same text sat in the composer.
+    expect(h.store.messagesBySession.s1 ?? []).toEqual([]);
+    expect(h.store.running.s1).toBeFalsy();
+  });
+});
