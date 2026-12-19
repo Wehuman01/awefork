@@ -337,6 +337,35 @@ describe("story digests", () => {
     expect(h.state.digestGroupForSession("opencode", group.summarySessionId)).toBeNull();
   });
 
+  it("parks the digest on the anchor story's tab when the user is on another tab", async () => {
+    const h = await bootState();
+    // The boot leaves story-b's tab active; the digest starts from story-a's.
+    await h.state.activateCanvasTab("tab-1");
+    h.holdPrompts();
+    const done = h.state.startDigest({
+      stories: h.stories,
+      scope: "story",
+      model: null,
+      length: "brief",
+    });
+    await vi.advanceTimersByTimeAsync(5);
+    const summaryId = required(h.state.digestGroups.at(-1)).summarySessionId ?? "";
+    // The summary takes minutes: the user moves on to story-b's tab meanwhile.
+    await h.state.activateCanvasTab("tab-2");
+    h.releasePrompts();
+    h.emit({ type: "message.started", sessionId: summaryId, messageId: `ans-${summaryId}` });
+    h.append(summaryId, row(`ans-${summaryId}`, "assistant", "跨故事总结完成"));
+    h.emit({ type: "session.idle", sessionId: summaryId });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await done).toBe(true);
+
+    // The summary is a branch of story-a: it lands on story-a's tab, and the
+    // tab the user moved to keeps its own story.
+    expect(h.store.activeCanvasTabId).toBe("tab-2");
+    expect(h.store.selectedId).toBe(ROOT_B.id);
+    expect(h.store.canvasTabs.find((tab) => tab.id === "tab-1")?.selectedId).toBe(summaryId);
+  });
+
   it("mirrors every state change into the sidecar", async () => {
     const h = await bootState();
     await runDigest(h, { stories: h.stories, scope: "story", model: null, length: "brief" });

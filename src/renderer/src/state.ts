@@ -2554,6 +2554,80 @@ export async function selectSession(
 }
 
 /**
+ * Land on `sessionId` for a flow that grew out of `sourceSessionId` — a
+ * forked send, a compressed branch, an exported copy, a digest. The landing
+ * belongs to the tab showing the source story. That tab active: the plain
+ * in-place selection. The user on another tab by the time the flow's awaits
+ * returned (a fork copy and the listing after it take seconds on a big
+ * story): the landing is parked on the source story's tab, which takes it
+ * when the user comes back — in place it took over whatever tab the user
+ * had moved to and replaced its story with this one. No tab shows the
+ * source story any more (closed meanwhile): in place, as before.
+ */
+async function landFromSource(
+  sourceSessionId: string,
+  sessionId: string,
+  options: { focus?: boolean } = {},
+): Promise<void> {
+  const sourceRoot = storyRootOf(visibleSessions.value, state.lineage, sourceSessionId);
+  const tab =
+    sourceRoot === null ? undefined : state.canvasTabs.find((t) => t.rootId === sourceRoot);
+  if (!tab || tab.id === state.activeCanvasTabId) {
+    await selectSession(sessionId, options);
+    return;
+  }
+  // selectSession stays silent on a session the listing dropped; so does the park.
+  const session = visibleSessions.value.find((s) => s.id === sessionId);
+  if (!session) return;
+  const previousRoot = tab.rootId;
+  tab.selectedId = session.id;
+  tab.selectedTurnId = null;
+  tab.directory = session.directory;
+  tab.rootId = storyRootOf(visibleSessions.value, state.lineage, session.id);
+  if (tab.rootId !== previousRoot) forgetTabStory(previousRoot);
+  persistTabs();
+}
+
+/**
+ * The selection just left a session that vanished from the pool (deleted or
+ * archived): land on `landing` (a same-story branch), else the sidebar
+ * `neighbor`, else the directory's latest session. A story another tab
+ * already shows is reached by switching to that tab — landing on it in
+ * place left the emptied tab as a second tab on one story — and the
+ * emptied tab closes, as if the user had closed it.
+ */
+async function landAfterHide(landing: string | null, neighbor: string | null): Promise<void> {
+  state.selectedId = null;
+  state.selectedTurnId = null;
+  const target = landing ?? neighbor ?? latestSessionId(directorySessions.value);
+  if (!target) {
+    await leaveEmptiedDirectory();
+    return;
+  }
+  const emptied = state.activeCanvasTabId;
+  const root = storyRootOf(visibleSessions.value, state.lineage, target);
+  const owner =
+    root === null ? undefined : state.canvasTabs.find((t) => t.rootId === root && t.id !== emptied);
+  // An owner whose session the last listing dropped is left alone: its
+  // activation would ask the backend again before switching, and the close
+  // below relies on the switch having happened.
+  if (
+    emptied === null ||
+    !owner?.selectedId ||
+    !visibleSessions.value.some((s) => s.id === owner.selectedId)
+  ) {
+    await selectSession(target);
+    return;
+  }
+  // The switch is synchronous up to its message load (the listing check
+  // above): by the next line the emptied tab is blank and no longer active,
+  // so closing it removes it without activating a neighbour.
+  const switching = activateCanvasTab(owner.id);
+  await closeCanvasTab(emptied);
+  await switching;
+}
+
+/**
  * Lock the pane onto one of the SELECTED session's turns without requiring a
  * canvas node: the find bar's walk uses buildTurns (message rows), which
  * covers inherited-prefix turns the canvas graph deliberately dedupes. The
@@ -2564,6 +2638,31 @@ export function selectTurnByMessageId(messageId: string): void {
   if (!state.selectedId) return;
   state.selectedTurnId = `${state.selectedId}:${messageId}`;
   syncActiveTab();
+}
+
+/**
+ * Finish a turn selection whose story may have needed a message load: lock
+ * the pane on `nodeId` and, when `center`, ask the canvas to center on it.
+ * The load takes as long as the story is big, and a tab clicked inside it
+ * is where the user is now — another story's turn must not be stamped onto
+ * that tab (the pane fell back to that story's last turn, and the reading
+ * position the user came back to was gone). The jump then parks on the
+ * story's own tab and takes effect when the user returns to it.
+ */
+function landTurn(sessionId: string, nodeId: string, center: boolean): void {
+  if (state.selectedId !== sessionId) {
+    const owner = state.canvasTabs.find((t) => t.selectedId === sessionId);
+    if (owner) {
+      owner.selectedTurnId = nodeId;
+      persistTabs();
+    }
+    return;
+  }
+  state.selectedTurnId = nodeId;
+  syncActiveTab();
+  if (center) {
+    state.turnJumpRequest = { nodeId, nonce: Date.now() };
+  }
 }
 
 /**
@@ -2579,13 +2678,21 @@ export async function selectTurn(
   // Clicking any card during a comparison (or a pick) returns to normal use.
   exitCompare();
   if (node.sessionId !== state.selectedId) {
-    await selectSession(node.sessionId);
+    // A branch of the story on screen switches in place, with no focus
+    // request — canvas clicks must not shift the view under the user's
+    // cursor. Another story (a key-turn mark of a different story) opens
+    // the way the tab preference asks: a story a tab already shows is
+    // reached by switching to that tab, not by turning this one into a
+    // second tab on it.
+    const root = storyRootOf(visibleSessions.value, state.lineage, node.sessionId);
+    const onScreen = activeCanvasTab.value?.rootId ?? null;
+    if (root === null || root === onScreen) {
+      await selectSession(node.sessionId);
+    } else {
+      await openSession(node.sessionId);
+    }
   }
-  state.selectedTurnId = node.id;
-  syncActiveTab();
-  if (options.focusCanvas) {
-    state.turnJumpRequest = { nodeId: node.id, nonce: Date.now() };
-  }
+  landTurn(node.sessionId, node.id, options.focusCanvas === true);
 }
 
 /**
@@ -2623,10 +2730,7 @@ export async function jumpToMessage(sessionId: string, messageId: string): Promi
           .filter((m) => m.role === "user")
           .at(-1)?.id;
   if (!anchor) return;
-  const nodeId = `${sessionId}:${anchor}`;
-  state.selectedTurnId = nodeId;
-  syncActiveTab();
-  state.turnJumpRequest = { nodeId, nonce: Date.now() };
+  landTurn(sessionId, `${sessionId}:${anchor}`, true);
 }
 
 /** Take (and clear) the pending session-menu request, if any. */
@@ -4389,23 +4493,35 @@ async function softDeleteSession(backend: BackendId, sessionId: string): Promise
   }
 
   if (active && state.selectedId === sessionId) {
-    state.selectedId = null;
-    state.selectedTurnId = null;
-    const target = landing ?? neighbor ?? latestSessionId(directorySessions.value);
-    if (target) await selectSession(target);
-    else await leaveEmptiedDirectory();
+    await landAfterHide(landing, neighbor);
   }
 }
 
-/** Put a soft-deleted session back: drop it from the trash, walk back in. */
-async function restoreTrashedSession(backend: BackendId, sessionId: string): Promise<boolean> {
+/**
+ * Put a soft-deleted session back: drop it from the trash, walk back in.
+ * `homeTabId` is the tab the story showed in when it was deleted.
+ */
+async function restoreTrashedSession(
+  backend: BackendId,
+  sessionId: string,
+  homeTabId: string | null,
+): Promise<boolean> {
   const ids = (await window.awefork.trashRemove(backend, sessionId)).map((entry) => entry.id);
   applyTrash(backend, ids);
   if (backend === state.activeBackend) {
     if (state.deletedToast?.sessionId === sessionId) state.deletedToast = null;
     // The session was never server-deleted; walk straight back into it.
     if (state.sessions.some((s) => s.id === sessionId)) {
-      await selectSession(sessionId, { focus: true });
+      // Still on the tab the story was deleted from (it shows the neighbour
+      // since): in place, as before. Anywhere else — another tab clicked
+      // before the undo, or that tab closed with the delete — the tab
+      // preference decides where it opens, so the undo never takes over the
+      // tab the user is on.
+      if (homeTabId !== null && homeTabId === state.activeCanvasTabId) {
+        await selectSession(sessionId, { focus: true });
+      } else {
+        await openSession(sessionId, { focus: true });
+      }
     }
   }
   return true;
@@ -4439,6 +4555,9 @@ export async function deleteSession(sessionId: string): Promise<void> {
   // also carry the undo promise.
   const ok = window.confirm(t("state.confirmDeleteSession", { title: session.title }));
   if (!ok) return;
+  // Undo hands the story back to the tab it showed in while the user is
+  // still on that tab.
+  const homeTabId = state.canvasTabs.find((t) => t.selectedId === sessionId)?.id ?? null;
   state.actionError = null;
   try {
     await softDeleteSession(backend, sessionId);
@@ -4450,7 +4569,7 @@ export async function deleteSession(sessionId: string): Promise<void> {
     backend,
     kind: "deleteSession",
     label: t("state.deleteSessionLabel", { title: titleOf(sessionId) }),
-    undo: () => restoreTrashedSession(backend, sessionId),
+    undo: () => restoreTrashedSession(backend, sessionId, homeTabId),
     redo: () => confirmSoftDelete(backend, sessionId),
   });
   // The toast is pure UI: fading it only hides the Undo button — the history
@@ -4518,11 +4637,7 @@ async function archiveSessionFlow(backend: BackendId, sessionId: string): Promis
   dropDraftsOfSession(sessionId);
   clearCompareOf(sessionId);
   if (state.selectedId === sessionId) {
-    state.selectedId = null;
-    state.selectedTurnId = null;
-    const target = landing ?? neighbor ?? latestSessionId(directorySessions.value);
-    if (target) await selectSession(target);
-    else await leaveEmptiedDirectory();
+    await landAfterHide(landing, neighbor);
   }
   return true;
 }
@@ -4765,11 +4880,7 @@ async function hardDeleteSession(backend: BackendId, sessionId: string): Promise
     state.lineage = keptLineage;
     state.sessions = state.sessions.filter((s) => s.id !== sessionId);
     if (state.selectedId === sessionId) {
-      state.selectedId = null;
-      state.selectedTurnId = null;
-      const target = landing ?? neighbor ?? latestSessionId(directorySessions.value);
-      if (target) await selectSession(target);
-      else await leaveEmptiedDirectory();
+      await landAfterHide(landing, neighbor);
     }
   } else {
     // A parked backend has no live view; prune its cached snapshot's session
@@ -5313,7 +5424,7 @@ export async function exportSessionAt(
     const exported = await window.awefork.exportSession(backend, sessionId, atMessageId);
     const box = { id: exported.id };
     await refreshSessions();
-    await selectSession(exported.id, { focus: true });
+    await landFromSource(sessionId, exported.id, { focus: true });
     track({
       backend,
       kind: "exportSession",
@@ -5326,7 +5437,7 @@ export async function exportSessionAt(
         const copy = await window.awefork.exportSession(backend, sessionId, atMessageId);
         box.id = copy.id;
         await refreshSessions();
-        if (backend === state.activeBackend) await selectSession(copy.id);
+        if (backend === state.activeBackend) await landFromSource(sessionId, copy.id);
         return true;
       },
     });
@@ -5490,7 +5601,7 @@ export async function compressSession(
         await refreshSessions();
         // No focus request: the new branch materializes right next to the cut
         // point, in sight; re-centering would only yank the view.
-        await selectSession(forked.id);
+        await landFromSource(sessionId, forked.id);
       }
       await window.awefork.compressSession(backend, targetId, plainModel(model) ?? preset);
       watchCompletion(backend, targetId, sentAt);
@@ -5976,7 +6087,7 @@ export async function sendDraft(): Promise<void> {
       // No focus request: the canvas stays parked where the user was looking.
       // The composer floated in the branch's next cell, and that's exactly
       // where the new card appears — re-centering would only yank the view.
-      await selectSession(forked.id);
+      await landFromSource(sentDraft.sessionId, forked.id);
       targetId = forked.id;
     } else {
       await selectSession(sentDraft.sessionId);
@@ -6685,7 +6796,8 @@ function openParallelRoundView(group: ParallelGroup): void {
   const landing =
     group.summaryVersions.at(-1)?.sessionId ?? group.summarySessionId ?? group.anchorSessionId;
   if (!landing || landing === state.selectedId) return;
-  void selectSession(landing);
+  // The round takes minutes: a tab clicked meanwhile is not taken over.
+  void landFromSource(group.anchorSessionId, landing);
 }
 
 /**
@@ -7188,8 +7300,9 @@ async function runDigestSummary(
   if (group.backend === state.activeBackend) {
     await refreshSessions();
     // Land on the digest card: the user asked for this summary, and the
-    // canvas has it — a jump they would otherwise have to hunt for.
-    void selectSession(summarySessionId);
+    // canvas has it — a jump they would otherwise have to hunt for. The
+    // summary run takes minutes: a tab clicked meanwhile is not taken over.
+    void landFromSource(group.anchorSessionId, summarySessionId);
   }
 }
 
@@ -8903,7 +9016,11 @@ export async function jumpToOverviewSession(
     }
     if (!navigationStillCurrent()) return false;
     if (state.selectedId !== sessionId) {
-      state.overview.error = t("overview.jumpMissing");
+      // A tab clicked while the story was loading is where the user is now:
+      // the session is fine, only this jump was left behind.
+      state.overview.error = visibleSessions.value.some((session) => session.id === sessionId)
+        ? t("overview.jumpInterrupted")
+        : t("overview.jumpMissing");
       return false;
     }
     if (state.messagesError) {
