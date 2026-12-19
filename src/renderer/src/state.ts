@@ -2310,6 +2310,15 @@ function pruneCanvasTabs(): boolean {
 }
 
 /**
+ * Latest tab activation. activateCanvasTab awaits (a listing, a message
+ * load), and a click that lands inside that wait owns the selection: an
+ * older activation that resumes afterwards must stand down instead of
+ * reading the moved selection as a failed restore — that blanked a live tab
+ * whenever a slow story made the user click another tab.
+ */
+let tabActivationSeq = 0;
+
+/**
  * Switch the canvas to another tab: park the outgoing selection, then restore
  * the incoming one through the normal selectSession path (directory, stream
  * parts, message load all come along). The saved camera follows separately
@@ -2319,6 +2328,7 @@ export async function activateCanvasTab(tabId: string): Promise<void> {
   if (tabId === state.activeCanvasTabId) return;
   const tab = state.canvasTabs.find((t) => t.id === tabId);
   if (!tab) return;
+  const activation = ++tabActivationSeq;
   // The tab's session can be missing from the last listing while the backend
   // still has it (a stale listing, a partial worktree merge, a session created
   // a moment ago in another window). Ask again before erasing the tab: this is
@@ -2326,7 +2336,8 @@ export async function activateCanvasTab(tabId: string): Promise<void> {
   // still doesn't know the session proves the story died.
   if (tab.selectedId && !visibleSessions.value.some((s) => s.id === tab.selectedId)) {
     await refreshSessions();
-    if (!state.canvasTabs.includes(tab)) return; // closed while the fetch ran
+    // Closed while the fetch ran, or another tab was clicked meanwhile.
+    if (!state.canvasTabs.includes(tab) || activation !== tabActivationSeq) return;
   }
   activeTabStoryDied = false;
   syncActiveTab();
@@ -2336,6 +2347,15 @@ export async function activateCanvasTab(tabId: string): Promise<void> {
   if (tab.selectedId) {
     const restoreTurnId = tab.selectedTurnId;
     await selectSession(tab.selectedId, { preserveTurnId: restoreTurnId });
+    if (activation !== tabActivationSeq) {
+      // Another tab was clicked while this story was loading. That activation
+      // parked this tab with its live selection but a cleared turn (the
+      // restore above never ran for it): put the reading position back, and
+      // leave the judging to the activation that is still current.
+      if (tab.selectedId !== null) tab.selectedTurnId = restoreTurnId;
+      persistTabs();
+      return;
+    }
     // selectSession stays silent when the session is gone (the prune only
     // catches up on refresh): a failed restore blanks the tab instead of
     // leaving it claiming a story the canvas isn't showing.
