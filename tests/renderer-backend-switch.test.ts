@@ -75,10 +75,10 @@ async function bootState(
     }),
     models: async () => [],
     messageAttachments: async () => [],
-    createSession: async () => OPENCODE_S1,
+    createSession: vi.fn(async () => OPENCODE_S1),
     fork: async () => OPENCODE_S1,
-    deleteSession: async () => [],
-    deleteMessage: async () => {},
+    deleteSession: vi.fn(async () => []),
+    deleteMessage: vi.fn(async () => {}),
     prompt: async () => {},
     abort: async () => {},
     respondInteraction: async () => {},
@@ -86,6 +86,7 @@ async function bootState(
     openSessionTerminal: async () => ({ ok: true }),
     pins: async () => [],
     togglePin: async () => [],
+    marks: vi.fn(async (backend: BackendId) => (backend === "codex" ? ["codex-mark"] : ["s1:m1"])),
     dirs: async () => [],
     pickDirectory: async () => null,
     tags: vi.fn(
@@ -149,9 +150,14 @@ async function bootState(
     selectSession: state.selectSession,
     setSessionTags: state.setSessionTags,
     refreshSessions: state.refreshSessions,
+    createSession: state.createSession,
+    deleteTurn: state.deleteTurn,
     /** Play a TUI-side change the parked backend will surface on return. */
     addOpencodeSession: () => {
       opencodeSessions = [OPENCODE_S1, OPENCODE_S2];
+    },
+    removeOpencodeSession: () => {
+      opencodeSessions = opencodeSessions.filter((session) => session.id !== OPENCODE_S1.id);
     },
   };
 }
@@ -321,5 +327,121 @@ describe("backend switch cache", () => {
     await h.refreshSessions();
     expect(h.store.archive.sessions).toEqual([{ id: "s1", archivedAt: 1 }]);
     expect(h.api.archiveRemove).not.toHaveBeenCalled();
+  });
+
+  it("does not let an older session refresh overwrite a newer one", async () => {
+    const h = await bootState();
+    let resolveOld!: (value: Awaited<ReturnType<AweforkApi["sessions"]>>) => void;
+    (h.api.sessions as ReturnType<typeof vi.fn>)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveOld = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ sessions: [OPENCODE_S1, OPENCODE_S2], lineage: {} });
+
+    const old = h.refreshSessions();
+    await Promise.resolve();
+    const fresh = h.refreshSessions();
+    await fresh;
+    resolveOld({ sessions: [OPENCODE_S1], lineage: {} });
+    await old;
+
+    expect(h.store.sessions.map((session) => session.id)).toEqual(["s1", "s2"]);
+  });
+
+  it("reloads a deleted turn through the backend that deleted it", async () => {
+    const h = await bootState();
+    let resolveDelete!: () => void;
+    (h.api.deleteMessage as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+    const node = {
+      id: "s1:m1",
+      kind: "turn" as const,
+      sessionId: "s1",
+      messageId: "m1",
+      title: "",
+      preview: "",
+      toolNames: [],
+      modelIds: [],
+      model: null,
+      createdAt: 1,
+      durationMs: null,
+      outputTokens: 0,
+      error: null,
+      col: 0,
+      row: 0,
+      x: 0,
+      y: 0,
+      height: 100,
+    };
+
+    const deleting = h.deleteTurn(node);
+    await Promise.resolve();
+    await h.switchBackend("codex");
+    resolveDelete();
+    await deleting;
+
+    expect(callsFor(h.messagesCalls, "opencode", "s1")).toBe(2);
+    expect(callsFor(h.messagesCalls, "codex", "s1")).toBe(0);
+    expect(h.store.sessions.map((session) => session.id)).toEqual(["c1"]);
+  });
+
+  it("does not apply a hard delete to the backend switched in while it was in flight", async () => {
+    const h = await bootState();
+    await h.createSession();
+    let resolveDelete!: (value: string[]) => void;
+    let deleteStarted!: () => void;
+    const deleteEntered = new Promise<void>((resolve) => {
+      deleteStarted = resolve;
+    });
+    (h.api.deleteSession as ReturnType<typeof vi.fn>).mockImplementationOnce(() => {
+      deleteStarted();
+      h.removeOpencodeSession();
+      return new Promise<string[]>((resolve) => {
+        resolveDelete = resolve;
+      });
+    });
+    const { undoSteps } = await import("../src/renderer/src/history");
+
+    const undoing = undoSteps();
+    await deleteEntered;
+    await h.switchBackend("codex");
+    resolveDelete([]);
+    await undoing;
+
+    expect(h.store.sessions.map((session) => session.id)).toEqual(["c1"]);
+    expect(h.store.marks).toEqual(["codex-mark"]);
+
+    await h.switchBackend("opencode");
+    expect(h.store.sessions).toEqual([]);
+    expect(h.store.selectedId).toBeNull();
+    expect(h.store.marks).toEqual([]);
+  });
+
+  it("does not leave a blank tab when creation finishes after a backend switch", async () => {
+    const h = await bootState();
+    let resolveCreate!: (session: SessionSummary) => void;
+    (h.api.createSession as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () =>
+        new Promise<SessionSummary>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+
+    const creating = h.createSession();
+    await Promise.resolve();
+    await h.switchBackend("codex");
+    resolveCreate(OPENCODE_S1);
+    await creating;
+
+    expect(h.store.canvasTabs).toHaveLength(1);
+    expect(h.store.canvasTabs[0]?.selectedId).toBe("c1");
+    expect(h.store.selectedId).toBe("c1");
   });
 });

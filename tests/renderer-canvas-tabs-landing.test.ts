@@ -54,6 +54,7 @@ const FORK_A: SessionSummary = {
 };
 
 const EXPORT_A: SessionSummary = { ...base, id: "export-a", title: "甲的副本", updatedAt: 4 };
+const CREATED: SessionSummary = { ...base, id: "created", title: "新会话", updatedAt: 5 };
 
 const MODEL: ModelChoice = { providerId: "demo", modelId: "first" };
 
@@ -166,7 +167,12 @@ async function bootState(sessions: SessionSummary[]) {
     },
     models: async () => [MODEL],
     messageAttachments: async () => [],
-    createSession: async () => STORY_A,
+    createSession: async () => {
+      await through("create");
+      listed.push(CREATED);
+      histories.set(`codex:${CREATED.id}`, structuredClone(ROWS_C));
+      return CREATED;
+    },
     fork: async () => {
       await through("fork");
       listed.push(FORK_A);
@@ -192,13 +198,18 @@ async function bootState(sessions: SessionSummary[]) {
     dirs: async () => [],
     pickDirectory: async () => null,
     trash: async () => [],
-    trashAdd: async () => [{ id: STORY_A.id, title: STORY_A.title }],
+    trashAdd: async (_backend: BackendId, id: string, title: string) => [{ id, title }],
     trashRemove: async () => {
       await through("trashRemove");
       return [];
     },
     archive: async () => ({ sessions: [], directories: [] }),
-    archiveAdd: async () => ({ sessions: [], directories: [] }),
+    archiveAdd: async (_backend: BackendId, kind: "session" | "directory", key: string) => {
+      await through("archiveAdd");
+      return kind === "session"
+        ? { sessions: [{ id: key, archivedAt: 1 }], directories: [] }
+        : { sessions: [], directories: [{ path: key, archivedAt: 1 }] };
+    },
     archiveRemove: async () => ({ sessions: [], directories: [] }),
     composer: async () => null,
     saveComposer: async () => {},
@@ -462,6 +473,147 @@ describe("delete and undo with tabs", () => {
     await undoSteps();
 
     expect(strip(state)).toBe(`[story-a][story-b] active=${tabC.id} selected=story-a`);
+  });
+});
+
+describe("tab snapshots follow hidden sessions and reading positions", () => {
+  it("stepTurn writes the reading position back to the active tab", async () => {
+    const { state, tabA } = await threeTabs();
+
+    state.stepTurn(-1);
+
+    expect(state.store.selectedTurnId).toBe(`${STORY_A.id}:u1`);
+    expect(tabA.selectedTurnId).toBe(`${STORY_A.id}:u1`);
+  });
+
+  it("sendPanePrompt clears the reading position in the active tab too", async () => {
+    const { state, tabA } = await threeTabs();
+    state.selectTurnByMessageId("u1");
+
+    await state.sendPanePrompt("继续");
+
+    expect(state.store.selectedTurnId).toBeNull();
+    expect(tabA.selectedTurnId).toBeNull();
+  });
+
+  it("soft-deleting an inactive story blanks its tab", async () => {
+    const { state, tabA, tabB } = await threeTabs();
+    await state.activateCanvasTab(tabA.id);
+
+    await state.deleteSession(STORY_B.id);
+
+    expect(state.visibleSessions.value.some((session) => session.id === STORY_B.id)).toBe(false);
+    expect(tabB.selectedId).toBeNull();
+    expect(tabB.selectedTurnId).toBeNull();
+    expect(tabB.rootId).toBeNull();
+    expect(state.store.selectedId).toBe(STORY_A.id);
+  });
+
+  it("archiving an inactive story blanks its tab", async () => {
+    const { state, tabA, tabB } = await threeTabs();
+    await state.activateCanvasTab(tabA.id);
+
+    await state.archiveSession(STORY_B.id);
+
+    expect(state.visibleSessions.value.some((session) => session.id === STORY_B.id)).toBe(false);
+    expect(tabB.selectedId).toBeNull();
+    expect(tabB.selectedTurnId).toBeNull();
+    expect(tabB.rootId).toBeNull();
+    expect(state.store.selectedId).toBe(STORY_A.id);
+  });
+
+  it("deleting a turn clears its reading position in the active tab", async () => {
+    const { state, tabA } = await threeTabs();
+    state.selectTurnByMessageId("u2");
+
+    await state.deleteTurn(turnNode(STORY_A.id, "u2"));
+
+    expect(state.store.selectedTurnId).toBeNull();
+    expect(tabA.selectedTurnId).toBeNull();
+  });
+
+  it("archiving a directory does not replace a selection made in another directory", async () => {
+    const otherOld: SessionSummary = {
+      ...base,
+      id: "other-old",
+      title: "旧项目会话",
+      directory: "/demo/other",
+      updatedAt: 1,
+    };
+    const otherNew: SessionSummary = {
+      ...base,
+      id: "other-new",
+      title: "新项目会话",
+      directory: "/demo/other",
+      updatedAt: 5,
+    };
+    const state = await bootState([STORY_A, STORY_B, STORY_C, otherOld, otherNew]);
+    await state.selectSession(STORY_C.id);
+    const slow = hold("archiveAdd");
+    const pending = state.archiveDirectory(STORY_C.directory);
+    await slow.entered;
+
+    await state.switchDirectory("/demo/other");
+    await state.selectSession(otherOld.id);
+    slow.release();
+    await pending;
+
+    expect(state.store.selectedDirectory).toBe("/demo/other");
+    expect(state.store.selectedId).toBe(otherOld.id);
+  });
+
+  it("deleting the last resident session leaves the active tab blank", async () => {
+    const state = await bootState([STORY_C]);
+    const { settings } = await import("../src/renderer/src/settings");
+    settings.files.residentFolder = STORY_C.directory;
+    await state.selectSession(STORY_C.id);
+    const tab = state.store.canvasTabs.find((item) => item.id === state.store.activeCanvasTabId);
+
+    await state.deleteSession(STORY_C.id);
+
+    expect(state.store.selectedId).toBeNull();
+    expect(tab?.selectedId).toBeNull();
+    expect(tab?.selectedTurnId).toBeNull();
+    expect(tab?.rootId).toBeNull();
+  });
+});
+
+describe("createSession landing", () => {
+  it("parks a new session beside the tab that started it when the user moves away", async () => {
+    const { state, tabA, tabC } = await threeTabs();
+    const slow = hold("create");
+    const pending = state.createSession();
+    await slow.entered;
+
+    await state.activateCanvasTab(tabC.id);
+    slow.release();
+    await pending;
+
+    expect(state.store.activeCanvasTabId).toBe(tabC.id);
+    expect(state.store.selectedId).toBe(STORY_C.id);
+    expect(tabA.selectedId).toBe(STORY_A.id);
+    const created = tabOf(state, CREATED.id);
+    expect(state.store.canvasTabs.indexOf(created)).toBe(state.store.canvasTabs.indexOf(tabA) + 1);
+    expect(state.store.composerFocusRequest).toBeNull();
+  });
+
+  it("parks an in-place creation on the starting tab without taking over the current tab", async () => {
+    const { state, tabA, tabC } = await threeTabs();
+    const { settings } = await import("../src/renderer/src/settings");
+    settings.canvas.sessionsInNewTab = false;
+    const slow = hold("create");
+    const pending = state.createSession();
+    await slow.entered;
+
+    await state.activateCanvasTab(tabC.id);
+    slow.release();
+    await pending;
+
+    expect(state.store.activeCanvasTabId).toBe(tabC.id);
+    expect(state.store.selectedId).toBe(STORY_C.id);
+    expect(tabA.selectedId).toBe(CREATED.id);
+    expect(tabA.rootId).toBe(CREATED.id);
+    expect(state.store.composerFocusRequest).toBeNull();
   });
 });
 

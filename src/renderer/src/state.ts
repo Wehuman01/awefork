@@ -1950,9 +1950,17 @@ async function flushTrash(): Promise<void> {
   }
 }
 
+/** Latest refresh wins, even when two reads of the same backend overlap. */
+let refreshSessionsSeq = 0;
+
 export async function refreshSessions(options: { markSeen?: boolean } = {}): Promise<void> {
   const backend = state.activeBackend;
   const generation = workspaceGeneration;
+  const refresh = ++refreshSessionsSeq;
+  const current = () =>
+    refresh === refreshSessionsSeq &&
+    generation === workspaceGeneration &&
+    backend === state.activeBackend;
   const scanAt = Date.now();
   try {
     const { sessions, lineage } = await window.awefork.sessions(backend);
@@ -1960,7 +1968,7 @@ export async function refreshSessions(options: { markSeen?: boolean } = {}): Pro
     // parked workspace now. Applying it would paint the old backend's sessions
     // into the new workspace and auto-select one — whose message load then
     // hits the wrong server (the cross-backend 500 on switching).
-    if (generation !== workspaceGeneration || backend !== state.activeBackend) return;
+    if (!current()) return;
     state.sessions = sessions;
     state.lineage = lineage;
     if (settings.labs.sessionOverview) {
@@ -2001,10 +2009,10 @@ export async function refreshSessions(options: { markSeen?: boolean } = {}): Pro
       const alive = new Set(sessions.map((s) => s.id));
       for (const entry of state.archive.sessions) {
         if (alive.has(entry.id)) continue;
-        if (generation !== workspaceGeneration) return;
+        if (!current()) return;
         try {
           const archive = await window.awefork.archiveRemove(backend, "session", entry.id);
-          if (generation !== workspaceGeneration || backend !== state.activeBackend) return;
+          if (!current()) return;
           state.archive = archive;
         } catch {
           // Left for the next refresh.
@@ -2012,7 +2020,7 @@ export async function refreshSessions(options: { markSeen?: boolean } = {}): Pro
       }
     }
 
-    if (generation !== workspaceGeneration || backend !== state.activeBackend) return;
+    if (!current()) return;
     if (!state.selectedDirectory && sessions.length > 0) {
       state.selectedDirectory = sessions.reduce((a, b) =>
         a.updatedAt > b.updatedAt ? a : b,
@@ -2035,11 +2043,11 @@ export async function refreshSessions(options: { markSeen?: boolean } = {}): Pro
     ) {
       await selectSession(refillSessionId(), { markSeen: options.markSeen });
     }
-    if (generation !== workspaceGeneration || backend !== state.activeBackend) return;
+    if (!current()) return;
     await ensureCanvasMessages();
   } catch (error) {
     // A failure from a parked world must not flag the active one offline.
-    if (generation === workspaceGeneration && backend === state.activeBackend) {
+    if (current()) {
       state.connectionError = error instanceof Error ? error.message : String(error);
       scheduleConnectionRetry();
     }
@@ -2216,6 +2224,82 @@ function syncActiveTab(): void {
   // prune's grace window owns that record, and re-rooting here would rename
   // the tab to "New canvas" over a listing gap.
   persistTabs();
+}
+
+/** Park a session on one tab without changing which tab is active. */
+function parkSessionOnTab(tab: CanvasTab, session: SessionSummary): void {
+  const previousRoot = tab.rootId;
+  tab.selectedId = session.id;
+  tab.selectedTurnId = null;
+  tab.directory = session.directory;
+  tab.rootId = storyRootOf(visibleSessions.value, state.lineage, session.id);
+  if (tab.rootId !== previousRoot) forgetTabStory(previousRoot);
+  if (tab.rootId !== null) {
+    const root = visibleSessions.value.find((item) => item.id === tab.rootId);
+    if (root) tabStorySummaries.set(tab.rootId, root);
+  }
+  persistTabs();
+}
+
+/** Remove hidden sessions from every tab, including tabs in a parked workspace. */
+function dropTabsForSessions(backend: BackendId, sessionIds: ReadonlySet<string>): void {
+  if (sessionIds.size === 0) return;
+  const active = backend === state.activeBackend;
+  const snapshot = active ? undefined : workspaceCache.get(backend);
+  const tabs = active ? state.canvasTabs : snapshot?.canvasTabs;
+  if (!tabs) return;
+  let changed = false;
+  for (const tab of tabs) {
+    if (tab.selectedId === null || !sessionIds.has(tab.selectedId)) continue;
+    if (active) forgetTabStory(tab.rootId);
+    tab.selectedId = null;
+    tab.selectedTurnId = null;
+    tab.rootId = null;
+    changed = true;
+  }
+  if (active) {
+    if (state.selectedId !== null && sessionIds.has(state.selectedId)) {
+      state.selectedId = null;
+      state.selectedTurnId = null;
+      state.streamParts = [];
+      changed = true;
+    }
+    if (changed) persistTabs();
+  } else if (snapshot) {
+    if (snapshot.selectedId !== null && sessionIds.has(snapshot.selectedId)) {
+      snapshot.selectedId = null;
+      snapshot.selectedTurnId = null;
+      changed = true;
+    }
+    if (changed) touchParkedWorkspace();
+  }
+}
+
+/** Clear a deleted turn from the live pane and every tab snapshot. */
+function clearTurnFromTabs(backend: BackendId, turnId: string): void {
+  const active = backend === state.activeBackend;
+  const snapshot = active ? undefined : workspaceCache.get(backend);
+  const tabs = active ? state.canvasTabs : snapshot?.canvasTabs;
+  if (!tabs) return;
+  let changed = false;
+  for (const tab of tabs) {
+    if (tab.selectedTurnId !== turnId) continue;
+    tab.selectedTurnId = null;
+    changed = true;
+  }
+  if (active) {
+    if (state.selectedTurnId === turnId) {
+      state.selectedTurnId = null;
+      changed = true;
+    }
+    if (changed) persistTabs();
+  } else if (snapshot) {
+    if (snapshot.selectedTurnId === turnId) {
+      snapshot.selectedTurnId = null;
+      changed = true;
+    }
+    if (changed) touchParkedWorkspace();
+  }
 }
 
 /**
@@ -2508,6 +2592,8 @@ export async function selectSession(
   if (!sessionId) return;
   const session = visibleSessions.value.find((item) => item.id === sessionId);
   if (!session) return;
+  const backend = state.activeBackend;
+  const generation = workspaceGeneration;
   // A fresh selection is also the compare lens's off switch.
   exitCompare();
   state.selectedDirectory = session.directory;
@@ -2517,7 +2603,7 @@ export async function selectSession(
   // before that refresh would have nothing to fall back on.
   lastSelectedSummary = session;
   state.selectedTurnId = null;
-  state.streamParts = [...(streamBuffers.get(streamKey(state.activeBackend, sessionId)) ?? [])];
+  state.streamParts = [...(streamBuffers.get(streamKey(backend, sessionId)) ?? [])];
   state.messagesError = null;
   if (options.focus) {
     state.focusRequest = { sessionId, nonce: Date.now() };
@@ -2532,7 +2618,12 @@ export async function selectSession(
   // Tab restoration explicitly carries its reading position across the
   // message reload. Keep ordinary selectSession calls as unconditional
   // refreshes and reset them to the tip as before.
-  if (state.selectedId === sessionId && options.preserveTurnId) {
+  if (
+    backend === state.activeBackend &&
+    generation === workspaceGeneration &&
+    state.selectedId === sessionId &&
+    options.preserveTurnId
+  ) {
     const prefix = `${sessionId}:`;
     const messageId = options.preserveTurnId.startsWith(prefix)
       ? options.preserveTurnId.slice(prefix.length)
@@ -2548,8 +2639,13 @@ export async function selectSession(
   // A session on screen counts as a viewed result, so the overview stops
   // calling it 新结果 — unless the read failed (nothing was actually shown).
   // The overview's own jump pins the revision it was showing instead.
-  if (options.markSeen !== false && state.messagesError === null) {
-    void markOverviewSeen(state.activeBackend, sessionId);
+  if (
+    options.markSeen !== false &&
+    backend === state.activeBackend &&
+    generation === workspaceGeneration &&
+    state.messagesError === null
+  ) {
+    void markOverviewSeen(backend, sessionId);
   }
 }
 
@@ -2568,7 +2664,10 @@ async function landFromSource(
   sourceSessionId: string,
   sessionId: string,
   options: { focus?: boolean } = {},
+  backend: BackendId = state.activeBackend,
+  generation: number = workspaceGeneration,
 ): Promise<void> {
+  if (backend !== state.activeBackend || generation !== workspaceGeneration) return;
   const sourceRoot = storyRootOf(visibleSessions.value, state.lineage, sourceSessionId);
   const tab =
     sourceRoot === null ? undefined : state.canvasTabs.find((t) => t.rootId === sourceRoot);
@@ -2579,13 +2678,7 @@ async function landFromSource(
   // selectSession stays silent on a session the listing dropped; so does the park.
   const session = visibleSessions.value.find((s) => s.id === sessionId);
   if (!session) return;
-  const previousRoot = tab.rootId;
-  tab.selectedId = session.id;
-  tab.selectedTurnId = null;
-  tab.directory = session.directory;
-  tab.rootId = storyRootOf(visibleSessions.value, state.lineage, session.id);
-  if (tab.rootId !== previousRoot) forgetTabStory(previousRoot);
-  persistTabs();
+  parkSessionOnTab(tab, session);
 }
 
 /**
@@ -2599,6 +2692,7 @@ async function landFromSource(
 async function landAfterHide(landing: string | null, neighbor: string | null): Promise<void> {
   state.selectedId = null;
   state.selectedTurnId = null;
+  syncActiveTab();
   const target = landing ?? neighbor ?? latestSessionId(directorySessions.value);
   if (!target) {
     await leaveEmptiedDirectory();
@@ -2752,6 +2846,7 @@ export function stepTurn(delta: number): void {
   const target = selectedTurns.value[pane.index + delta];
   if (!target) return;
   state.selectedTurnId = `${target.sessionId}:${target.messageId}`;
+  syncActiveTab();
 }
 
 // ── branch compare (⇄) ───────────────────────────────────────────────────────────────────────
@@ -4488,13 +4583,22 @@ async function softDeleteSession(backend: BackendId, sessionId: string): Promise
   } catch (error) {
     // Could not persist the soft delete — show the session again rather than
     // risk hiding it with no way to complete or undo the deletion.
-    if (active) state.trash = state.trash.filter((id) => id !== sessionId);
+    if (backend === state.activeBackend) {
+      state.trash = state.trash.filter((id) => id !== sessionId);
+    } else {
+      const snapshot = workspaceCache.get(backend);
+      if (snapshot) {
+        snapshot.trash = snapshot.trash.filter((id) => id !== sessionId);
+        touchParkedWorkspace();
+      }
+    }
     throw error;
   }
 
-  if (active && state.selectedId === sessionId) {
+  if (backend === state.activeBackend && state.selectedId === sessionId) {
     await landAfterHide(landing, neighbor);
   }
+  dropTabsForSessions(backend, new Set([sessionId]));
 }
 
 /**
@@ -4568,16 +4672,18 @@ export async function deleteSession(sessionId: string): Promise<void> {
   const entry = track({
     backend,
     kind: "deleteSession",
-    label: t("state.deleteSessionLabel", { title: titleOf(sessionId) }),
+    label: t("state.deleteSessionLabel", { title: session.title }),
     undo: () => restoreTrashedSession(backend, sessionId, homeTabId),
     redo: () => confirmSoftDelete(backend, sessionId),
   });
   // The toast is pure UI: fading it only hides the Undo button — the history
   // entry stays undoable until the restart flush.
-  state.deletedToast = { sessionId, title: session.title, entryId: entry.id };
-  setTimeout(() => {
-    if (state.deletedToast?.sessionId === sessionId) state.deletedToast = null;
-  }, TOAST_MS);
+  if (backend === state.activeBackend) {
+    state.deletedToast = { sessionId, title: session.title, entryId: entry.id };
+    setTimeout(() => {
+      if (state.deletedToast?.sessionId === sessionId) state.deletedToast = null;
+    }, TOAST_MS);
+  }
 }
 
 /**
@@ -4625,20 +4731,24 @@ async function archiveRemoveOrThrow(
  * returns quietly — the redo path is idempotent.
  */
 async function archiveSessionFlow(backend: BackendId, sessionId: string): Promise<boolean> {
-  const session = state.sessions.find((s) => s.id === sessionId);
+  const session = findSessionAnywhere(backend, sessionId);
   // Already archived (redo path) — idempotent, nothing to do.
   if (!session) return true;
   // Same landing rule as delete: same-story branch first, else the sidebar
   // neighbor — both computed while the session is still in the pool.
-  const neighbor = pickNeighborId(flatDirectorySessionIds(), sessionId);
-  const landing = landingAfterHide(sessionId);
+  const active = backend === state.activeBackend;
+  const neighbor = active ? pickNeighborId(flatDirectorySessionIds(), sessionId) : null;
+  const landing = active ? landingAfterHide(sessionId) : null;
 
   await archiveAddOrThrow(backend, "session", sessionId);
-  dropDraftsOfSession(sessionId);
-  clearCompareOf(sessionId);
-  if (state.selectedId === sessionId) {
-    await landAfterHide(landing, neighbor);
+  if (backend === state.activeBackend) {
+    dropDraftsOfSession(sessionId);
+    clearCompareOf(sessionId);
+    if (state.selectedId === sessionId) {
+      await landAfterHide(landing, neighbor);
+    }
   }
+  dropTabsForSessions(backend, new Set([sessionId]));
   return true;
 }
 
@@ -4656,7 +4766,7 @@ export async function archiveSession(sessionId: string): Promise<void> {
   track({
     backend,
     kind: "archiveSession",
-    label: t("state.archiveSessionLabel", { title: titleOf(sessionId) }),
+    label: t("state.archiveSessionLabel", { title: session.title }),
     undo: () => archiveRemoveOrThrow(backend, "session", sessionId),
     redo: () => archiveSessionFlow(backend, sessionId),
   });
@@ -4664,20 +4774,35 @@ export async function archiveSession(sessionId: string): Promise<void> {
 
 /** Full-fledged archive of a directory: every session under the path hides. */
 async function archiveDirectoryFlow(backend: BackendId, directory: string): Promise<boolean> {
-  const selectedHere =
-    state.selectedDirectory === directory ||
-    state.sessions.some((s) => s.id === state.selectedId && s.directory === directory);
   await archiveAddOrThrow(backend, "directory", directory);
+  const sessions =
+    backend === state.activeBackend
+      ? state.sessions
+      : (workspaceCache.get(backend)?.sessions ?? []);
+  const hiddenIds = new Set(
+    sessions.filter((session) => session.directory === directory).map((session) => session.id),
+  );
+  if (backend !== state.activeBackend) {
+    dropTabsForSessions(backend, hiddenIds);
+    return true;
+  }
   dropDraftsOfDirectory(directory);
   // A directory archive can hide either compared branch — drop the lens.
   exitCompare();
-  if (!selectedHere) return true;
+  // Decide from the selection that exists when the write returns, not the one
+  // that happened to be active when the archive started.
+  const selectedHidden = state.selectedId !== null && hiddenIds.has(state.selectedId);
+  const directoryHidden = state.selectedDirectory === directory;
+  dropTabsForSessions(backend, hiddenIds);
+  if (!selectedHidden && !directoryHidden) return true;
   state.selectedId = null;
   state.selectedTurnId = null;
-  if (state.selectedDirectory === directory) {
+  syncActiveTab();
+  if (directoryHidden) {
     // The open project went away — move to the busiest remaining directory,
     // or the empty state when it was the last one.
     await leaveEmptiedDirectory();
+    syncActiveTab();
   } else {
     // Only the selected session lived under the archived path; stay in the
     // current project and land on its latest session.
@@ -4784,7 +4909,9 @@ export async function deleteTurn(node: TurnNode): Promise<void> {
       deleted += 1;
     }
   } catch (error) {
-    state.actionError = error instanceof Error ? error.message : String(error);
+    if (backend === state.activeBackend) {
+      state.actionError = error instanceof Error ? error.message : String(error);
+    }
   }
   // A partial failure keeps whatever the server removed; only log a lock when
   // at least one message actually disappeared so an empty "delete" is not
@@ -4798,17 +4925,23 @@ export async function deleteTurn(node: TurnNode): Promise<void> {
       label: t("state.deleteTurnLabel", { title: truncate(node.title ?? firstText) }),
     });
   }
-  if (state.selectedTurnId === node.id) state.selectedTurnId = null;
+  clearTurnFromTabs(backend, node.id);
   // IPC already pruned the sidecar; drop the key from the live map too so the
   // marks panel doesn't keep a ghost row until the next boot.
   const markKey = node.id;
-  if (state.marks.includes(markKey)) {
-    state.marks = state.marks.filter((k) => k !== markKey);
+  const marks =
+    backend === state.activeBackend ? state.marks : (workspaceCache.get(backend)?.marks ?? []);
+  if (marks.includes(markKey)) {
+    applyMarks(
+      backend,
+      marks.filter((key) => key !== markKey),
+    );
   }
   // Show what the server actually has now, whether the delete fully landed
   // or stopped halfway; the session's updatedAt changed either way.
-  await loadSessionMessages(sessionId);
-  void refreshSessions();
+  messageLoads.invalidate(backend, sessionId);
+  await loadSessionMessages(sessionId, true, backend);
+  if (backend === state.activeBackend) void refreshSessions();
 }
 
 /** Current directory's sessions flattened in sidebar display order. */
@@ -4840,29 +4973,31 @@ function showUpdateToast(text: string): void {
 }
 
 async function hardDeleteSession(backend: BackendId, sessionId: string): Promise<void> {
-  const active = backend === state.activeBackend;
   if (isSessionRunning(backend, sessionId)) {
     throw new Error(t("state.sessionRunningDelete"));
   }
-  // Neighbor + same-story landing, computed while the session is still pooled.
-  let landing: string | null = null;
-  let neighbor: string | null = null;
-  if (active) {
-    neighbor = pickNeighborId(flatDirectorySessionIds(), sessionId);
-    landing = landingAfterHide(sessionId);
-  }
   const pins = await window.awefork.deleteSession(backend, sessionId);
+  // The user may have switched backends while the delete was in flight. The
+  // result still belongs to `backend`, never to whichever workspace is visible
+  // when the IPC returns.
+  const active = backend === state.activeBackend;
+  // Neighbor + same-story landing, computed while the session is still pooled.
+  const neighbor = active ? pickNeighborId(flatDirectorySessionIds(), sessionId) : null;
+  const landing = active ? landingAfterHide(sessionId) : null;
   messageLoads.invalidate(backend, sessionId);
   applyPins(backend, pins);
   forgetOverviewSession(backend, sessionId);
   // A deleted session's queue has nowhere to drain to.
   clearQueuedPrompts(backend, sessionId);
+  stopWatch(backend, sessionId);
+  streamBuffers.delete(streamKey(backend, sessionId));
+  setStreamTail(backend, sessionId, null);
+  setRunning(backend, sessionId, false);
+  clearRecent(backend, sessionId);
+  delete state.messagesBySession[sessionId];
+  sessionTipIds.delete(sessionId);
+  attemptedMessages.delete(sessionId);
   if (active) {
-    stopWatch(backend, sessionId);
-    streamBuffers.delete(streamKey(backend, sessionId));
-    setStreamTail(backend, sessionId, null);
-    setRunning(backend, sessionId, false);
-    clearRecent(backend, sessionId);
     // Main prunes the tags sidecar with the delete; mirror it locally so the
     // filter shelf and right-click menu don't offer a dead session's labels.
     removeLocalSessionTags(sessionId);
@@ -4870,11 +5005,8 @@ async function hardDeleteSession(backend: BackendId, sessionId: string): Promise
     // Same for key-turn marks: drop every key of this session from the live map.
     applyMarks(
       backend,
-      state.marks.filter((k) => !k.startsWith(`${sessionId}:`)),
+      state.marks.filter((key) => !key.startsWith(`${sessionId}:`)),
     );
-    delete state.messagesBySession[sessionId];
-    sessionTipIds.delete(sessionId);
-    attemptedMessages.delete(sessionId);
     const { [sessionId]: goneLineage, ...keptLineage } = state.lineage;
     void goneLineage;
     state.lineage = keptLineage;
@@ -4883,17 +5015,19 @@ async function hardDeleteSession(backend: BackendId, sessionId: string): Promise
       await landAfterHide(landing, neighbor);
     }
   } else {
-    // A parked backend has no live view; prune its cached snapshot's session
-    // list and lineage so a switch back renders the true remaining set.
+    // A parked backend has no live view; prune its cached snapshot so a switch
+    // back renders the true remaining set.
     const snap = workspaceCache.get(backend);
     if (snap) {
       snap.sessions = snap.sessions.filter((s) => s.id !== sessionId);
       const { [sessionId]: goneLineage, ...keptLineage } = snap.lineage;
       void goneLineage;
       snap.lineage = keptLineage;
+      snap.marks = snap.marks.filter((key) => !key.startsWith(`${sessionId}:`));
       touchParkedWorkspace();
     }
   }
+  dropTabsForSessions(backend, new Set([sessionId]));
   try {
     applyTrash(
       backend,
@@ -4913,6 +5047,8 @@ async function hardDeleteSession(backend: BackendId, sessionId: string): Promise
  */
 export async function createSession(directory?: string): Promise<void> {
   const backend = state.activeBackend;
+  const generation = workspaceGeneration;
+  const homeTabId = state.activeCanvasTabId;
   state.actionError = null;
   // Frozen at entry: redo must recreate in the project the original landed in,
   // not wherever the user has navigated by the time undo is pressed.
@@ -4921,19 +5057,46 @@ export async function createSession(directory?: string): Promise<void> {
   try {
     created = await window.awefork.createSession(backend, target);
   } catch (error) {
-    state.actionError = error instanceof Error ? error.message : String(error);
+    if (backend === state.activeBackend) {
+      state.actionError = error instanceof Error ? error.message : String(error);
+    }
     return;
   }
   const box = { id: created.id };
   // The setting decides whether the new session lands in a fresh tab
-  // (keeping the active tab's story untouched) or switches in place; redo
-  // repeats the same landing so undo/redo never hijack a tab either way.
-  const land = async (id: string, focus: boolean): Promise<void> => {
-    if (settings.canvas.sessionsInNewTab) {
-      await openCanvasTab(id);
-    } else {
-      await selectSession(id, focus ? { focus: true } : {});
+  // (keeping the active tab's story untouched) or switches in place. If the
+  // user moved to another tab while creation was in flight, park the result on
+  // the tab that started it instead of taking over the tab they moved to.
+  const land = async (id: string, focus: boolean): Promise<boolean> => {
+    if (backend !== state.activeBackend) return false;
+    const session = visibleSessions.value.find((item) => item.id === id);
+    if (!session) return false;
+    const home = state.canvasTabs.find((tab) => tab.id === homeTabId);
+    if (home && home.id === state.activeCanvasTabId) {
+      if (settings.canvas.sessionsInNewTab) {
+        await openCanvasTab(id);
+      } else {
+        await selectSession(id, focus ? { focus: true } : {});
+      }
+      return state.selectedId === id;
     }
+    if (home && (!settings.canvas.sessionsInNewTab || home.selectedId === null)) {
+      parkSessionOnTab(home, session);
+      return false;
+    }
+    canvasTabSeq += 1;
+    const tab: CanvasTab = {
+      id: `tab-${canvasTabSeq}`,
+      rootId: null,
+      selectedId: null,
+      selectedTurnId: null,
+      directory: session.directory,
+    };
+    const anchor = home ?? state.canvasTabs.find((item) => item.id === state.activeCanvasTabId);
+    const at = anchor ? state.canvasTabs.indexOf(anchor) : -1;
+    state.canvasTabs.splice(at < 0 ? state.canvasTabs.length : at + 1, 0, tab);
+    parkSessionOnTab(tab, session);
+    return false;
   };
   track({
     backend,
@@ -4946,14 +5109,18 @@ export async function createSession(directory?: string): Promise<void> {
     redo: async () => {
       const s = await window.awefork.createSession(backend, target);
       box.id = s.id;
+      if (backend !== state.activeBackend) return true;
+      const redoGeneration = workspaceGeneration;
       await refreshSessions();
-      if (backend === state.activeBackend) await land(s.id, false);
+      if (backend !== state.activeBackend || redoGeneration !== workspaceGeneration) return true;
+      await land(s.id, false);
       return true;
     },
   });
+  if (backend !== state.activeBackend || generation !== workspaceGeneration) return;
   await refreshSessions();
-  await land(created.id, true);
-  state.composerFocusRequest = Date.now();
+  if (backend !== state.activeBackend || generation !== workspaceGeneration) return;
+  if (await land(created.id, true)) state.composerFocusRequest = Date.now();
 }
 
 // ── the resident folder (＋ / settings / context menu) ─────────────────
@@ -5419,32 +5586,41 @@ export async function exportSessionAt(
   atMessageId: string | null,
 ): Promise<void> {
   const backend = state.activeBackend;
+  const generation = workspaceGeneration;
+  const sourceTitle = titleOf(sessionId);
   state.actionError = null;
   try {
     const exported = await window.awefork.exportSession(backend, sessionId, atMessageId);
     const box = { id: exported.id };
-    await refreshSessions();
-    await landFromSource(sessionId, exported.id, { focus: true });
     track({
       backend,
       kind: "exportSession",
-      label: t("state.exportSessionLabel", { title: titleOf(sessionId) }),
+      label: t("state.exportSessionLabel", { title: sourceTitle }),
       undo: async () => {
         await hardDeleteSession(backend, box.id);
         return true;
       },
       redo: async () => {
+        const redoGeneration = workspaceGeneration;
         const copy = await window.awefork.exportSession(backend, sessionId, atMessageId);
         box.id = copy.id;
+        if (backend !== state.activeBackend || redoGeneration !== workspaceGeneration) return true;
         await refreshSessions();
-        if (backend === state.activeBackend) await landFromSource(sessionId, copy.id);
+        if (backend !== state.activeBackend || redoGeneration !== workspaceGeneration) return true;
+        await landFromSource(sessionId, copy.id, {}, backend, redoGeneration);
         return true;
       },
     });
+    if (backend !== state.activeBackend || generation !== workspaceGeneration) return;
+    await refreshSessions();
+    if (backend !== state.activeBackend || generation !== workspaceGeneration) return;
+    await landFromSource(sessionId, exported.id, { focus: true }, backend, generation);
   } catch (error) {
-    state.actionError = t("state.exportFailed", {
-      error: error instanceof Error ? error.message : String(error),
-    });
+    if (backend === state.activeBackend) {
+      state.actionError = t("state.exportFailed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 }
 
@@ -5521,6 +5697,9 @@ export async function compressSession(
   atMessageId?: string | null,
 ): Promise<void> {
   const backend = state.activeBackend;
+  const generation = workspaceGeneration;
+  const sourceTitle = titleOf(sessionId);
+  const inheritedTags = [...tagsOf(sessionId)];
   if (!state.capabilities.compress) return;
   const turns = buildTurns(sessionId, state.messagesBySession[sessionId] ?? []);
   const tipId = turns[turns.length - 1]?.messageId ?? null;
@@ -5543,6 +5722,7 @@ export async function compressSession(
   // summarize takes no default: providerID/modelID are required, so the pick
   // must be concrete. Load the catalog if no draft opened one yet.
   await ensureModels();
+  if (backend !== state.activeBackend || generation !== workspaceGeneration) return;
   const catalogFirst = state.models[0];
   if (!catalogFirst) {
     state.actionError = t("state.noModelsForCompress");
@@ -5560,6 +5740,7 @@ export async function compressSession(
   try {
     const model = await askCompressModel(sessionId, preset, viaFork);
     if (!model) return;
+    if (backend !== state.activeBackend || generation !== workspaceGeneration) return;
     // The dialog takes time and a run can start while it is open; only the
     // in-place path has to re-check, the fork path still must not.
     if (!viaFork && isSessionRunning(backend, sessionId)) {
@@ -5586,22 +5767,26 @@ export async function compressSession(
     try {
       if (viaFork) {
         const forked = await window.awefork.fork(backend, sessionId, atMessageId ?? tipId);
-        await inheritTagsOnFork(backend, forked.id, tagsOf(sessionId));
+        await inheritTagsOnFork(backend, forked.id, inheritedTags);
         targetId = forked.id;
         setRunning(backend, forked.id, true);
         try {
           await window.awefork.renameSession(
             backend,
             forked.id,
-            t("state.compressForkTitle", { title: titleOf(sessionId) }),
+            t("state.compressForkTitle", { title: sourceTitle }),
           );
         } catch {
           /* A title is optional; the compressed fork stays usable without one. */
         }
-        await refreshSessions();
-        // No focus request: the new branch materializes right next to the cut
-        // point, in sight; re-centering would only yank the view.
-        await landFromSource(sessionId, forked.id);
+        if (backend === state.activeBackend && generation === workspaceGeneration) {
+          await refreshSessions();
+          // No focus request: the new branch materializes right next to the cut
+          // point, in sight; re-centering would only yank the view.
+          if (backend === state.activeBackend && generation === workspaceGeneration) {
+            await landFromSource(sessionId, forked.id, {}, backend, generation);
+          }
+        }
       }
       await window.awefork.compressSession(backend, targetId, plainModel(model) ?? preset);
       watchCompletion(backend, targetId, sentAt);
@@ -5611,9 +5796,11 @@ export async function compressSession(
       // whose own streaming run must keep its flag.
       if (targetId !== sessionId || parentOwnRun) setRunning(backend, targetId, false);
       if (parentOwnRun) settleRun(backend, sessionId, "aborted");
-      state.actionError = t("state.compressFailed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      if (backend === state.activeBackend) {
+        state.actionError = t("state.compressFailed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     } finally {
       if (targetId !== sessionId && parentOwnRun) setRunning(backend, sessionId, false);
     }
@@ -6087,7 +6274,7 @@ export async function sendDraft(): Promise<void> {
       // No focus request: the canvas stays parked where the user was looking.
       // The composer floated in the branch's next cell, and that's exactly
       // where the new card appears — re-centering would only yank the view.
-      await landFromSource(sentDraft.sessionId, forked.id);
+      await landFromSource(sentDraft.sessionId, forked.id, {}, backend, generation);
       targetId = forked.id;
     } else {
       await selectSession(sentDraft.sessionId);
@@ -6795,9 +6982,9 @@ async function finishParallelRound(group: ParallelGroup): Promise<void> {
 function openParallelRoundView(group: ParallelGroup): void {
   const landing =
     group.summaryVersions.at(-1)?.sessionId ?? group.summarySessionId ?? group.anchorSessionId;
-  if (!landing || landing === state.selectedId) return;
+  if (!landing || landing === state.selectedId || group.backend !== state.activeBackend) return;
   // The round takes minutes: a tab clicked meanwhile is not taken over.
-  void landFromSource(group.anchorSessionId, landing);
+  void landFromSource(group.anchorSessionId, landing, {}, group.backend, workspaceGeneration);
 }
 
 /**
@@ -7115,6 +7302,7 @@ export interface DigestRequest {
  */
 export async function startDigest(request: DigestRequest): Promise<boolean> {
   const backend = state.activeBackend;
+  const generation = workspaceGeneration;
   const stories = request.stories.slice(0, MAX_DIGEST_STORIES);
   if (stories.length === 0) return false;
   state.digestDialogOpen = false;
@@ -7124,6 +7312,7 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
   const empty: string[] = [];
   for (const story of stories) {
     const material = await digestMaterialOf(story, request.scope, backend);
+    if (backend !== state.activeBackend || generation !== workspaceGeneration) return false;
     if (material) materials.push(material);
     else empty.push(story.title);
   }
@@ -7140,6 +7329,7 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
   const anchorMessageId = messageIdOfTurnKey(first.selectedTurnId);
   const directory =
     state.sessions.find((session) => session.id === anchorSessionId)?.directory ?? "";
+  if (backend !== state.activeBackend || generation !== workspaceGeneration) return false;
   let forked: SessionSummary;
   try {
     forked = await window.awefork.fork(backend, anchorSessionId, anchorMessageId, {
@@ -7243,6 +7433,7 @@ async function runDigestSummary(
 ): Promise<void> {
   const summarySessionId = group.summarySessionId;
   if (!summarySessionId) return;
+  const generation = workspaceGeneration;
   group.status = "running";
   group.error = null;
   const prompt = buildDigestPrompt(materials, group.settings.length, locale.value);
@@ -7302,7 +7493,9 @@ async function runDigestSummary(
     // Land on the digest card: the user asked for this summary, and the
     // canvas has it — a jump they would otherwise have to hunt for. The
     // summary run takes minutes: a tab clicked meanwhile is not taken over.
-    void landFromSource(group.anchorSessionId, summarySessionId);
+    if (generation === workspaceGeneration) {
+      void landFromSource(group.anchorSessionId, summarySessionId, {}, group.backend, generation);
+    }
   }
 }
 
@@ -7322,6 +7515,7 @@ export async function sendPanePrompt(
   const sessionId = state.selectedId;
   const model = paneComposerModel.value;
   state.selectedTurnId = null;
+  syncActiveTab();
   const result = await sendPromptTo(sessionId, text, model, attachments);
   state.actionError = result.error;
   // false = the prompt never went out and was never admitted to the queue
@@ -7338,6 +7532,7 @@ export async function interruptPanePrompt(
   if (!state.selectedId || !text.trim()) return false;
   const model = paneComposerModel.value;
   state.selectedTurnId = null;
+  syncActiveTab();
   await interruptAndSend(text, model, attachments);
   // interruptAndSend leaves actionError null on success; any refusal (abort
   // refused, send refused) leaves the draft with the composer.
