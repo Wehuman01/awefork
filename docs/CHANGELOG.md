@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.6.0
+
+- **Canvas work stays on the tab that started it** — forks, compressed branches, exported copies, digests, deletes and undo now return to their source tab instead of taking over a tab the user clicked while the operation was loading. Creating a session follows the same rule: with 新标签 enabled it parks a background tab beside the origin; with it off it updates the origin tab without moving the current selection.
+- **Refreshes cannot travel backwards in time** — overlapping session reads from the same backend are ordered, so a slow older response can no longer overwrite a newer listing, prune live tabs or replace the current selection.
+- **Hidden sessions leave no ghost tabs** — deleting or archiving a session clears every tab that points at it, including background tabs and parked backend workspaces. Deleting the last session in a resident folder leaves a genuinely blank tab, and turn navigation, sends, interrupts and deletes keep the tab's saved reading position in sync.
+- **Backend-owned operations stay in their backend** — turn deletion reloads through the backend that performed it; hard deletes, directory archives, exports, compression and digest landings re-check the active backend and workspace generation before touching visible state. A backend switch during an operation can no longer write the old backend's result into the new workspace.
+- **Wheel zoom works in both directions over cards** — scrolling up or down over a turn card now zooms the canvas consistently instead of one direction being swallowed by the card.
+
+### Install
+
+The macOS arm64 DMG is not attached to this release yet.
+
 ## v0.5.9
 
 - **Find in the turn pane, lit with the canvas** — a 22k-token reply hid its needles: the canvas search's jump dropped the reader at the turn's top and cleared the query, so finding the mention again meant eyeballing a wall of text. The pane now has its own find bar (🔍 in the pane header, or ⌘F while the pane holds the focus) that marks every VISIBLE hit across the whole branch — through tables, code blocks, lists and links — and Enter/⇧Enter walk them turn by turn, switching the pane to the next turn with hits and wrapping at both ends. The bar edits the SAME query the canvas story search holds, so typing rings the matching cards while the text lights up, and a story-search jump keeps the query alive (panel folds, the pill shows the hit count, the pane opens pre-marked on the exact line). The counter counts what the renderer can actually show — matches inside `**bold**` syntax or TeX render no visible text and are honestly not counted — and both views clear together (find bar ✕, canvas panel ✕, or Esc). Scope notes: the ⇄ compare lens and the ✦ summary tabs stay find-free (two independent columns / another session's text); Thought folds and math output are not searched.
