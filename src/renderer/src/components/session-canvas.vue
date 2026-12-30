@@ -325,10 +325,9 @@
         <div class="draft-head">
           <span class="draft-tag"
             >{{ t("canvas.draft") }} ·
-            {{ store.draft?.atMessageId == null ? t("canvas.continueBranch") : t("canvas.newBranch") }}</span
+            {{ draftForks ? t("canvas.newBranch") : t("canvas.continueBranch") }}</span
           >
           <button
-            v-if="store.draft?.atMessageId != null"
             type="button"
             class="draft-ctx"
             :class="{ on: store.draft?.contextMode === 'none' }"
@@ -379,7 +378,7 @@
         <textarea
           ref="draftTextarea"
           :value="store.draft?.text"
-          :placeholder="store.draft?.atMessageId == null ? t('canvas.phContinue') : t('canvas.phNew')"
+          :placeholder="draftForks ? t('canvas.phNew') : t('canvas.phContinue')"
           @input="setDraftText(($event.target as HTMLTextAreaElement).value)"
           @keydown.meta.enter.prevent="submitDraft"
           @keydown.ctrl.enter.prevent="submitDraft"
@@ -1059,12 +1058,23 @@ const ZOOM_MAX = 1.8;
 const draftNode = computed(() =>
   store.draft ? (nodeById.value.get(store.draft.nodeId) ?? null) : null,
 );
+// A mid-story draft always forks; a tip draft forks only after opting out of
+// the parent's history. Keep the header, placeholder and cell in agreement.
+const draftForks = computed(
+  () => store.draft?.atMessageId != null || store.draft?.contextMode === "none",
+);
 // The draft floats in the branch's next free cell — the exact spot the sent
 // turn's card will take — so the composer reads as the story's next card.
 const draftCell = computed(() => {
   const anchor = draftNode.value;
   if (!anchor || !store.draft) return null;
-  return draftCellFor(anchor, store.draft.atMessageId, graph.value.nodes);
+  return draftCellFor(
+    anchor,
+    // A tip fork has no cut message id; the graph still places it on the row
+    // below the anchor (also for an empty-session stub), so mirror that here.
+    draftForks.value ? (store.draft.atMessageId ?? anchor.messageId ?? anchor.id) : null,
+    graph.value.nodes,
+  );
 });
 const draftX = computed(() => draftCell.value?.x ?? 0);
 const draftY = computed(() => draftCell.value?.y ?? 0);

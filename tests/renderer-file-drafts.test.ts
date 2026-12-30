@@ -30,6 +30,14 @@ const SESSION: SessionSummary = {
   updatedAt: 1,
 };
 
+const EMPTY_FORK: SessionSummary = {
+  ...SESSION,
+  id: "s1-empty",
+  title: "从空白开始",
+  parentSessionId: "s1",
+  origin: "fork",
+};
+
 const MODEL: ModelChoice = { providerId: "oc", modelId: "glm-5.3" };
 
 function message(
@@ -100,7 +108,7 @@ async function bootState(options: { composer?: PersistedComposer | null } = {}) 
     models: async () => [],
     messageAttachments: async () => [],
     createSession: async () => SESSION,
-    fork: async () => SESSION,
+    fork: vi.fn(async () => EMPTY_FORK),
     deleteSession: async () => [],
     deleteMessage: async () => {},
     prompt: vi.fn(async () => {}),
@@ -462,6 +470,25 @@ describe("composer persistence of parked drafts", () => {
 });
 
 describe("sending", () => {
+  it("continues the original session when a tip draft keeps history", async () => {
+    const h = await bootState();
+    h.state.openDraft(TIP);
+    h.state.setDraftText("接着聊");
+    await h.state.sendDraft();
+    expect(h.api.fork).not.toHaveBeenCalled();
+    expect(h.api.prompt).toHaveBeenCalledWith("opencode", "s1", "接着聊", null, []);
+  });
+
+  it("forks an empty-context session when a tip draft opts out of history", async () => {
+    const h = await bootState();
+    h.state.openDraft(TIP);
+    h.state.setDraftText("从空白开始");
+    h.state.setDraftContextMode("none");
+    await h.state.sendDraft();
+    expect(h.api.fork).toHaveBeenCalledWith("opencode", "s1", null, { context: "none" });
+    expect(h.api.prompt).toHaveBeenCalledWith("opencode", "s1-empty", "从空白开始", null, []);
+  });
+
   it("does not resurrect the sent text on the next visit", async () => {
     const h = await bootState();
     h.state.openDraft(TIP);

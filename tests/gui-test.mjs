@@ -731,6 +731,56 @@ try {
   }, 5000, "query fully cleared");
   check("closing the canvas panel clears the inherited query for good", true);
 
+  // 4e. Tip drafts keep “continue” as the default, but expose the same ✂
+  //     switch as mid-story forks. Opting out retargets the draft as a new
+  //     branch without changing the parent session.
+  await retry(
+    () =>
+      cdp.evaluate(`(() => {
+        const chips = [...document.querySelectorAll('.turn .add-chip')];
+        const tip = chips.find((el) => /继续这个分支|Continue this branch/.test(el.title));
+        if (!tip) throw new Error('no session-tip + chip');
+        tip.click();
+        return true;
+      })()`),
+    5000,
+    "open tip draft",
+  );
+  const tipDraft = await retry(
+    () =>
+      cdp.evaluate(`({
+        tag: document.querySelector('.draft-tag')?.textContent ?? '',
+        toggle: document.querySelector('.draft-ctx')?.textContent ?? '',
+        placeholder: document.querySelector('.draft textarea')?.getAttribute('placeholder') ?? '',
+      })`),
+    5000,
+    "tip draft visible",
+  );
+  check(
+    "tip draft keeps continue as the default and shows the context switch",
+    /继续分支|continue branch/.test(tipDraft.tag) && /带历史|With history/.test(tipDraft.toggle),
+    JSON.stringify(tipDraft),
+  );
+  await retry(() => cdp.evaluate(`document.querySelector('.draft-ctx').click()`), 5000, "cut tip context");
+  const cutTipDraft = await retry(
+    () =>
+      cdp.evaluate(`({
+        tag: document.querySelector('.draft-tag')?.textContent ?? '',
+        toggle: document.querySelector('.draft-ctx')?.textContent ?? '',
+        placeholder: document.querySelector('.draft textarea')?.getAttribute('placeholder') ?? '',
+      })`),
+    5000,
+    "tip draft cut label",
+  );
+  check(
+    "tip draft can switch to an empty-context fork",
+    /新分支|new branch/.test(cutTipDraft.tag) &&
+      /空上下文|Empty context/.test(cutTipDraft.toggle) &&
+      /长出新分支|forks a new branch/.test(cutTipDraft.placeholder),
+    JSON.stringify(cutTipDraft),
+  );
+  await cdp.evaluate(`document.querySelector('.draft .close').click()`);
+
   // 5. Fork flow: ＋ on a mid turn opens a draft; sending grows a new branch.
   await retry(() => cdp.evaluate(`document.querySelectorAll(".turn .add-chip")[0].click()`), 5000, "open draft");
   const draft = await retry(

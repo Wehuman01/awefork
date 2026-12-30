@@ -6217,10 +6217,11 @@ function plainModel(model: ModelChoice | null): ModelChoice | null {
 
 /**
  * Send the draft: a mid-story turn forks the session at that turn and prompts
- * the new branch; a session tip (or a stub) simply continues that session in
- * place. Either way the app lands IN the target session with the pane
- * following its newest turn, while the canvas keeps its current view — the
- * new card materializes in the draft's cell, already in sight.
+ * the new branch; a session tip normally continues that session in place, but
+ * an empty-context tip draft forks a fresh branch at the tip. Either way the
+ * app lands IN the target session with the pane following its newest turn,
+ * while the canvas keeps its current view — the new card materializes in the
+ * draft's cell, already in sight.
  */
 export async function sendDraft(): Promise<void> {
   const draft = state.draft;
@@ -6251,10 +6252,10 @@ export async function sendDraft(): Promise<void> {
     // switch, so dropping the send here hands it back on the next visit
     // instead of firing an invisible run and writing over the new backend.
     if (stale()) return;
-    if (sentDraft.atMessageId) {
-      // Rule B ask first: a mid-turn fork must know whether to carry the
-      // parent's tags before it creates the branch. Dismissing the dialog
-      // cancels the send — the draft stays open for another try.
+    if (sentDraft.atMessageId || sentDraft.contextMode === "none") {
+      // Rule B ask first: a fork must know whether to carry the parent's tags
+      // before it creates the branch. Dismissing the dialog cancels the send —
+      // the draft stays open for another try.
       const decision = await askForkTags(sentDraft.sessionId);
       if (decision.canceled) return;
       const inheritTags = decision.inherit ? [...tagsOf(sentDraft.sessionId)] : [];
