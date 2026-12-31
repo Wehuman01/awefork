@@ -14,6 +14,7 @@ import type {
 } from "../src/shared/types";
 import { createDiagnosticsMock } from "./helpers/diagnostics-mock";
 import { createOverviewCacheMock, createOverviewLedgerMock } from "./helpers/overview-ledger-mock";
+import { mountVueForTest } from "./helpers/vue-host";
 
 /**
  * The after-the-fact digest flow against scripted IPC: two parked stories,
@@ -234,6 +235,7 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => {
   vi.clearAllTimers();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   delete (globalThis as unknown as { window?: unknown }).window;
 });
 
@@ -515,6 +517,78 @@ describe("story digests", () => {
         await again;
       }
     }
+  });
+
+  it("hides the empty-story hint once a story is picked", async () => {
+    const h = await bootState();
+    const DigestDialog = (await import("../src/renderer/src/components/digest-dialog.vue")).default;
+    vi.stubGlobal("document", {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      hasFocus: () => true,
+    });
+    window.addEventListener = vi.fn();
+    window.removeEventListener = vi.fn();
+    const view = await mountVueForTest(DigestDialog);
+    h.state.setDigestDialogOpen(true);
+    await view.tick();
+    const list = view.requireByClass("cs-story-list");
+    const first = view.descendants(list).find((node) => node.type === "button");
+    expect(first).toBeTruthy();
+    first?.props.onClick?.();
+    await view.tick();
+
+    expect(view.byClass("cs-empty")).toBeUndefined();
+    view.app.unmount();
+  });
+
+  it("does not let an older summary clear a newly opened dialog", async () => {
+    const h = await bootState();
+    const DigestDialog = (await import("../src/renderer/src/components/digest-dialog.vue")).default;
+    vi.stubGlobal("document", {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      hasFocus: () => true,
+    });
+    window.addEventListener = vi.fn();
+    window.removeEventListener = vi.fn();
+    const view = await mountVueForTest(DigestDialog);
+    const open = async () => {
+      h.state.setDigestDialogOpen(true);
+      await view.tick();
+    };
+    const pickStory = async (index: number) => {
+      const list = view.requireByClass("cs-story-list");
+      const button = view.descendants(list).filter((node) => node.type === "button")[index];
+      expect(button).toBeTruthy();
+      button?.props.onClick?.();
+      await view.tick();
+    };
+
+    await open();
+    await pickStory(0);
+    expect(view.textOf(view.requireByClass("cs-count"))).toBe("1 / 12");
+    const start = view.byClass("cs-start")?.props.onClick as (() => Promise<void>) | undefined;
+    expect(start).toBeTypeOf("function");
+    const pending = start?.();
+    await vi.advanceTimersByTimeAsync(5);
+    const summaryId = h.state.digestGroups[0]?.summarySessionId ?? "";
+    expect(summaryId).not.toBe("");
+
+    await open();
+    await pickStory(1);
+    expect(view.textOf(view.requireByClass("cs-count"))).toBe("1 / 12");
+
+    h.emit({ type: "message.started", sessionId: summaryId, messageId: `ans-${summaryId}` });
+    h.append(summaryId, row(`ans-${summaryId}`, "assistant", "第一份总结"));
+    h.emit({ type: "session.idle", sessionId: summaryId });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await pending;
+    await view.tick();
+
+    expect(view.textOf(view.requireByClass("cs-count"))).toBe("1 / 12");
+    expect(view.byClass("cs-start")?.props.disabled).toBe(false);
+    view.app.unmount();
   });
 
   it("restores a persisted digest as inert history", async () => {

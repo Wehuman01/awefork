@@ -12,7 +12,7 @@
           <span v-for="(pick, index) in picks" :key="sourceKey(pick)" :title="pick.title">
             <b>{{ index + 1 }}</b>{{ pick.title }}
           </span>
-          <span v-if="!picks.length" class="cs-empty">{{ canvasMode ? dt('noSources') : dt('noStories') }}</span>
+          <span v-if="!selectionCount" class="cs-empty">{{ canvasMode ? dt('noSources') : dt('noStories') }}</span>
         </div>
         <p v-if="!canvasMode" class="cs-hint">{{ dt('storyHint') }}</p>
         <div v-if="!canvasMode" class="cs-story-list">
@@ -95,6 +95,7 @@ const mode = ref<"synthesize" | "verify" | "compare" | "custom">("synthesize");
 const instructions = ref("");
 const picked = ref<string[]>([]);
 const running = ref(false);
+let dialogEpoch = 0;
 const max = MAX_DIGEST_STORIES;
 const options = computed(() => digestStoryOptions.value);
 const picks = computed(() => store.digestPicks);
@@ -147,12 +148,15 @@ function subOf(option: (typeof options.value)[number]): string {
 watch(
   () => store.digestDialogOpen,
   (isOpen, _wasOpen, onCleanup) => {
+    dialogEpoch += 1;
     if (!isOpen) {
       // The summary runs on after the dialog closes; a later visit starts fresh.
       picked.value = [];
       running.value = false;
       return;
     }
+    picked.value = [];
+    running.value = false;
     model.value = defaultDigestModel.value;
     scope.value = canvasMode.value ? "context" : "story";
     // Requirements belong to the summary they were typed for: one
@@ -188,6 +192,7 @@ async function start(): Promise<void> {
           : [];
       });
   if (!stories.length) return;
+  const epoch = dialogEpoch;
   running.value = true;
   try {
     await startDigest({
@@ -198,9 +203,8 @@ async function start(): Promise<void> {
       method: mode.value,
       instructions: instructions.value,
     });
-    picked.value = [];
   } finally {
-    running.value = false;
+    if (epoch === dialogEpoch) running.value = false;
   }
 }
 </script>
