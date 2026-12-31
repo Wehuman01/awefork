@@ -410,10 +410,18 @@ export const dict: Record<string, { zh: string; en: string }> = {
     zh: "一轮的全部回答和汇总就绪后，自动跳到该轮的阅读视图，不用再找卡片上的 ⇄ 徽标。",
     en: "When a round's answers and summary are all in, jump straight to its reading view instead of hunting for the ⇄ badge on a card.",
   },
-  "settings.parallelDigest": { zh: "画布点选总结", en: "Canvas-picked story digest" },
-  "settings.parallelDigestDesc": {
-    zh: "关闭后画布卡片上的 ✦ 和故事标签栏的 ✦ 入口一并消失；已生成的总结仍可读。默认值与多模型汇总共用。",
-    en: "Turning it off removes the ✦ chip on canvas cards and the ✦ entry on the story-tab strip; digests already made stay readable. Shares the multi-model summary defaults.",
+  "settings.canvasSelection": {
+    zh: "画布多选与 AI 总结",
+    en: "Canvas multi-select and AI summaries",
+  },
+  "settings.canvasSelectionDesc": {
+    zh: "跨分支或标签选取回合，并排对比、复制或总结。关闭后仍可查看已生成的总结。",
+    en: "Select turns across branches or tabs to compare, copy or summarize. Existing summaries remain available when disabled.",
+  },
+  "settings.digestModel": { zh: "默认总结模型", en: "Default summary model" },
+  "settings.digestModelDesc": {
+    zh: "用于画布总结。每次生成前可以换模型。",
+    en: "Used for canvas summaries. You can choose a different model before sending.",
   },
   "settings.overviewShowRunning": { zh: "胶囊显示「运行中」计数", en: "Pill shows “running”" },
   "settings.overviewShowRunningDesc": {

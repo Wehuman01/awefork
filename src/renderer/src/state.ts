@@ -19,8 +19,17 @@ import {
 } from "../../shared/canvas-graph";
 import { selectCanvasSessions, storyRootOf } from "../../shared/canvas-scope";
 import type { DiagnosticEntry, DiagnosticUpdate } from "../../shared/diagnostics";
-import type { DigestGroup, DigestScope } from "../../shared/digest-types";
-import { restoreDigestGroup } from "../../shared/digest-types";
+import type {
+  DigestGroup,
+  DigestPreferences,
+  DigestScope,
+  DigestStorySource,
+} from "../../shared/digest-types";
+import {
+  MAX_DIGEST_INSTRUCTIONS,
+  MAX_DIGEST_SOURCES,
+  restoreDigestGroup,
+} from "../../shared/digest-types";
 import { samePath } from "../../shared/file-paths";
 import type { OverviewReadUpdate } from "../../shared/overview-ledger-types";
 import {
@@ -69,6 +78,7 @@ import {
   buildDigestPrompt,
   buildDigestStoryMaterial,
   type DigestStoryMaterial,
+  digestTurnsOfSession,
   sourceRecordOf,
 } from "./digest-sources";
 import { digestRecordFromGroup } from "./digests";
@@ -145,8 +155,8 @@ export const parallelGroups = reactive<ParallelGroup[]>([]);
  */
 export const digestGroups = reactive<DigestGroup[]>([]);
 
-/** How many stories one digest may summarize — the dialog's hard cap too. */
-export const MAX_DIGEST_STORIES = 4;
+/** The toolbar and dialog share the persisted record's source limit. */
+export const MAX_DIGEST_STORIES = MAX_DIGEST_SOURCES;
 
 /**
  * The digest a session belongs to: its summary fork of any version. Unlike
@@ -199,12 +209,7 @@ export const digestStoryOptions = computed<DigestStoryOption[]>(() =>
   }),
 );
 
-/**
- * One canvas-picked story for a digest. The clicked card decides the
- * session the material walk starts from and the turn a "turn" scope reads;
- * the story root is the digest's unit — two cards of one tree are one
- * story, never two overlapping sources.
- */
+/** The root locates the story tab. The full turn key identifies a selection. */
 export interface DigestStoryPick {
   storyRootId: string;
   /** Session the clicked card belongs to — where the story's chain ends. */
@@ -218,65 +223,131 @@ export interface DigestStoryPick {
 function digestPickOfCard(sessionId: string, turnId: string | null): DigestStoryPick | null {
   const rootId = storyRootOf(visibleSessions.value, state.lineage, sessionId);
   if (!rootId) return null;
-  const root = visibleSessions.value.find((session) => session.id === rootId);
-  return { storyRootId: rootId, sessionId, selectedTurnId: turnId, title: root?.title ?? "" };
+  const session = visibleSessions.value.find((item) => item.id === sessionId);
+  const node = turnId ? turnGraph.value.nodes.find((item) => item.id === turnId) : null;
+  const model = node?.model?.modelId ?? node?.modelIds.at(-1);
+  const title = node
+    ? [model, truncate(node.title, 64)].filter(Boolean).join(" · ")
+    : (session?.title ?? "");
+  return { storyRootId: rootId, sessionId, selectedTurnId: turnId, title };
 }
 
-/** 1-based position of a card's story in the armed selection; 0 = not picked. */
-export function digestPickOrderOf(sessionId: string): number {
-  const rootId = storyRootOf(visibleSessions.value, state.lineage, sessionId);
-  if (!rootId) return 0;
-  const index = state.digestPicks.findIndex((pick) => pick.storyRootId === rootId);
-  return index < 0 ? 0 : index + 1;
+/** Cheap lookup on the canvas hot path, independent of the number of stories. */
+export function digestPickOrderOf(sessionId: string, turnId: string | null = null): number {
+  return (
+    state.digestPicks.findIndex(
+      (pick) => pick.sessionId === sessionId && pick.selectedTurnId === turnId,
+    ) + 1
+  );
 }
 
-/**
- * The ✦ card button: arm the selection with this card's story. A story
- * already picked is left in place (its position is the user's); at the cap
- * the click says so instead of silently doing nothing.
- */
+export const digestEnabled = computed(() => settings.labs.canvasSelection);
+export const defaultDigestModel = computed(() => {
+  const model = settings.labs.digestModel;
+  return model &&
+    state.models.some((m) => m.modelId === model.modelId && m.providerId === model.providerId)
+    ? model
+    : null;
+});
+
+export function beginDigestPicks(): void {
+  if (!digestEnabled.value) return;
+  if (state.comparePickFrom || state.compare) exitCompare();
+  state.digestPicking = true;
+}
+
+/** Replace a marquee selection with exact graph turns, preserving their pick order. */
+export function selectDigestTurns(turnIds: readonly string[]): void {
+  if (!digestEnabled.value) return;
+  beginDigestPicks();
+  const ids = [...new Set(turnIds)];
+  const picks = ids
+    .slice(0, MAX_DIGEST_STORIES)
+    .flatMap((id) => {
+      const node = turnGraph.value.nodes.find((item) => item.id === id && item.kind === "turn");
+      return node ? [digestPickOfCard(node.sessionId, node.id)] : [];
+    })
+    .filter((pick): pick is DigestStoryPick => pick !== null);
+  // Tip picks carry no turn id, so a box drawn over the canvas leaves them alone.
+  const tips = state.digestPicks.filter((pick) => pick.selectedTurnId === null);
+  state.digestPicks = [...tips, ...picks].slice(0, MAX_DIGEST_STORIES);
+  state.actionError =
+    tips.length + ids.length > MAX_DIGEST_STORIES
+      ? t("state.digestPicksMaxed", { max: MAX_DIGEST_STORIES })
+      : null;
+}
+
 export function armDigestPick(sessionId: string, turnId: string | null = null): void {
-  const pick = digestPickOfCard(sessionId, turnId);
-  if (!pick) return;
-  if (state.digestPicks.some((item) => item.storyRootId === pick.storyRootId)) return;
+  if (!digestEnabled.value || digestPickOrderOf(sessionId, turnId)) return;
   if (state.digestPicks.length >= MAX_DIGEST_STORIES) {
     state.actionError = t("state.digestPicksMaxed", { max: MAX_DIGEST_STORIES });
     return;
   }
+  const pick = digestPickOfCard(sessionId, turnId);
+  if (!pick) return;
+  beginDigestPicks();
   state.actionError = null;
   state.digestPicks = [...state.digestPicks, pick];
 }
 
-/**
- * A canvas card click while the selection is armed: toggle the card's story
- * in or out — the same reroute compare's pick mode puts on selectNode.
- * Removing the last story disarms.
- */
 export function toggleDigestPick(sessionId: string, turnId: string | null = null): void {
-  const rootId = storyRootOf(visibleSessions.value, state.lineage, sessionId);
-  if (!rootId) return;
-  if (state.digestPicks.some((pick) => pick.storyRootId === rootId)) {
-    state.digestPicks = state.digestPicks.filter((pick) => pick.storyRootId !== rootId);
+  const order = digestPickOrderOf(sessionId, turnId);
+  if (order) {
+    state.digestPicks = state.digestPicks.toSpliced(order - 1, 1);
     return;
   }
   armDigestPick(sessionId, turnId);
 }
 
-/** Drop the armed selection (the floating bar's ✕, Esc, a consumed digest). */
-export function cancelDigestPicks(): void {
+export function clearDigestPicks(): void {
   state.digestPicks = [];
 }
 
-/**
- * The digest's gate: the multi-model labs switch AND its own opt-out row
- * in settings. Every entry (the tab strip's ✦, the canvas ✦ chip and its
- * floating bar) reads this one flag, so the feature can never be half
- * reachable. Flipping it off mid-selection drops the armed picks — a
- * selection the entries can no longer act on must not linger.
- */
-export const digestEnabled = computed(
-  () => settings.labs.parallelModels && settings.labs.parallel.digest,
+export function cancelDigestPicks(): void {
+  clearDigestPicks();
+  state.digestPicking = false;
+  state.digestDialogOpen = false;
+}
+
+/** The same exact answers feed local comparison and copy, even across canvas tabs. */
+export const pickedTurns = computed(() =>
+  state.digestPicks.flatMap((pick) => {
+    const turns = digestTurnsOfSession(
+      pick.sessionId,
+      state.messagesBySession[pick.sessionId] ?? [],
+    );
+    const turn = pick.selectedTurnId
+      ? turns.find((t) => `${t.sessionId}:${t.messageId}` === pick.selectedTurnId)
+      : turns.at(-1);
+    return turn ? [turn] : [];
+  }),
 );
+
+export async function openDigestSource(
+  source: Pick<DigestStorySource, "sessionId" | "turnMessageId">,
+): Promise<void> {
+  if (!visibleSessions.value.some((session) => session.id === source.sessionId)) {
+    state.actionError = t("state.digestSourcesGone");
+    return;
+  }
+  if (source.turnMessageId) {
+    const prefix = `${source.sessionId}:`;
+    const messageId = source.turnMessageId.startsWith(prefix)
+      ? source.turnMessageId.slice(prefix.length)
+      : null;
+    const rows =
+      state.messagesBySession[source.sessionId] ?? (await loadSessionMessages(source.sessionId));
+    const found = messageId && rows?.some((row) => row.id === messageId && row.role === "user");
+    if (!found) {
+      state.actionError = t("state.digestSourcesGone");
+      return;
+    }
+    await selectTurn(
+      { sessionId: source.sessionId, id: source.turnMessageId },
+      { focusCanvas: true },
+    );
+  } else await openSession(source.sessionId, { focus: true });
+}
 
 watch(digestEnabled, (on) => {
   if (!on) cancelDigestPicks();
@@ -578,12 +649,8 @@ interface AppState {
   } | null;
   /** The open story-digest dialog (事后总结的故事选择); null state = closed. */
   digestDialogOpen: boolean;
-  /**
-   * Canvas-armed digest selection: the stories picked with the ✦ card
-   * button, in pick order (≤ MAX_DIGEST_STORIES). Empty = not armed. The
-   * floating bar shows while armed and hands these to the dialog as its
-   * pre-picked set.
-   */
+  /** Multi-select stays active while empty, until Esc or explicit exit. */
+  digestPicking: boolean;
   digestPicks: DigestStoryPick[];
   /** Latest compaction completion notice; drives the 🗜 toast, auto-clears. */
   compressedToast: string | null;
@@ -756,6 +823,7 @@ const state = reactive<AppState>({
   forkTagAsk: null,
   compressAsk: null,
   digestDialogOpen: false,
+  digestPicking: false,
   digestPicks: [],
   compressedToast: null,
   infoToast: null,
@@ -792,6 +860,9 @@ const state = reactive<AppState>({
 
 export const store = readonly(state);
 
+// Selections may span story tabs and projects. Session IDs only have meaning on their own backend.
+watch(() => state.activeBackend, cancelDigestPicks, { flush: "sync" });
+
 /**
  * How many runs each non-active backend has in flight. The visible maps only
  * carry the active backend, so a window parked on opencode has no way to see
@@ -826,6 +897,17 @@ export const visibleSessions = computed<SessionSummary[]>(() => {
     state.sessions.filter((s) => !trashed.has(s.id)),
     state.archive,
   );
+});
+
+// A single-session delete or archive must never act on the rest of the selection.
+watch(visibleSessions, (sessions) => {
+  if (!state.digestPicks.length) return;
+  const remaining = state.digestPicks.filter((pick) =>
+    sessions.some((s) => s.id === pick.sessionId),
+  );
+  if (remaining.length === state.digestPicks.length) return;
+  state.digestPicks = remaining;
+  state.digestDialogOpen = false;
 });
 
 /**
@@ -966,6 +1048,14 @@ export const turnGraph = computed<TurnGraph>(() => {
       .filter((group) => group.backend === state.activeBackend && group.summarySessionId)
       .map((group) => [group.summarySessionId, group]),
   );
+  const digestTitles = new Map(
+    digestGroups
+      .filter((group) => group.backend === state.activeBackend)
+      .flatMap((group) => [
+        ...(group.summarySessionId ? [[group.summarySessionId, group] as const] : []),
+        ...group.versions.map((version) => [version.sessionId, group] as const),
+      ]),
+  );
   const seen = new Set<string>();
   for (const node of graph.nodes) {
     const group = summaries.get(node.sessionId);
@@ -975,6 +1065,12 @@ export const turnGraph = computed<TurnGraph>(() => {
         prompt: truncate(group.prompt, 28),
         time: parallelStamp(group),
       });
+      continue;
+    }
+    const digest = digestTitles.get(node.sessionId);
+    if (digest && !seen.has(node.sessionId)) {
+      seen.add(node.sessionId);
+      node.title = digestTitleOf(digest);
     }
   }
   return graph;
@@ -1374,7 +1470,12 @@ const publishMessages = createMessagePublisher({
     const keys = Object.keys(state.messagesBySession);
     for (const key of keys) {
       if (keys.length <= MAX_CACHED_SESSIONS) break;
-      if (key === sessionId || key === state.selectedId) continue;
+      if (
+        key === sessionId ||
+        key === state.selectedId ||
+        state.digestPicks.some((p) => p.sessionId === key)
+      )
+        continue;
       delete state.messagesBySession[key];
     }
   },
@@ -2766,7 +2867,7 @@ function landTurn(sessionId: string, nodeId: string, center: boolean): void {
  * so the view never shifts under the user's cursor.
  */
 export async function selectTurn(
-  node: TurnNode,
+  node: Pick<TurnNode, "sessionId" | "id">,
   options: { focusCanvas?: boolean } = {},
 ): Promise<void> {
   // Clicking any card during a comparison (or a pick) returns to normal use.
@@ -2902,6 +3003,7 @@ export async function enterCompare(leftId: string, rightId: string): Promise<voi
   if (leftId === rightId) return;
   const inDirectory = new Set(directorySessions.value.map((s) => s.id));
   if (!inDirectory.has(leftId) || !inDirectory.has(rightId)) return;
+  if (state.digestPicking) cancelDigestPicks();
   state.comparePickFrom = null;
   state.compare = { leftId, rightId };
   widenContextForCompare();
@@ -2939,6 +3041,7 @@ export function compareWithParent(sessionId: string): void {
  * comparison with `sessionId`. A card of the same session (or Esc) cancels.
  */
 export function beginComparePick(sessionId: string): void {
+  if (state.digestPicking) cancelDigestPicks();
   if (state.compare) exitCompare();
   state.comparePickFrom = sessionId;
 }
@@ -7172,7 +7275,7 @@ async function createParallelSummary(
 
 // ── after-the-fact digests (多故事事后总结) ──────────────────────────────
 //
-// The retroactive sibling of a round: up to four stories the user already
+// The retroactive sibling of a round: turns or stories the user already
 // ran are summarized into one ✂ empty-context fork on the first story's
 // tree. The summary machinery is the round's (fork → rename → prompt →
 // settle → read back → version); what differs is the material — whole
@@ -7187,13 +7290,14 @@ async function createParallelSummary(
  * first parent the window does not know, exactly like storyRootOf.
  */
 function storySessionPath(sessionId: string): string[] {
-  const byId = new Map(state.sessions.map((session) => [session.id, session]));
+  const byId = new Map(visibleSessions.value.map((session) => [session.id, session]));
   const path: string[] = [];
   const walked = new Set<string>();
   let current: string | null = sessionId;
   while (current && byId.has(current) && !walked.has(current)) {
     walked.add(current);
     path.push(current);
+    if (isEmptyContext(current)) break;
     const parent: string | null =
       state.lineage[current]?.parentId ?? byId.get(current)?.parentSessionId ?? null;
     current = parent && byId.has(parent) ? parent : null;
@@ -7208,21 +7312,26 @@ async function loadStoryMessages(
 ): Promise<Record<string, readonly ChatMessage[]>> {
   const messages: Record<string, readonly ChatMessage[]> = {};
   for (const id of path) {
+    if (backend !== state.activeBackend) break;
     messages[id] =
       state.messagesBySession[id] ?? (await loadSessionMessages(id, false, backend)) ?? [];
   }
   return messages;
 }
 
-/** The message id half of a `sessionId:messageId` turn key; null when absent. */
-function messageIdOfTurnKey(key: string | null): string | null {
-  if (!key) return null;
-  const at = key.indexOf(":");
-  return at < 0 ? null : key.slice(at + 1);
-}
-
 function digestStamp(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+/** A short label for the digest's summary branch and its canvas card. */
+function digestTitleOf(group: DigestGroup): string {
+  return t("state.digestSessionTitle", {
+    titles: `${group.sources
+      .slice(0, 3)
+      .map((source) => truncate(source.title, 12))
+      .join("/")}${group.sources.length > 3 ? ` +${group.sources.length - 3}` : ""}`,
+    time: digestStamp(group.createdAt),
+  });
 }
 
 /** Mirror one digest into the main-owned sidecar so a restart still draws
@@ -7268,9 +7377,11 @@ async function digestMaterialOf(
   scope: DigestScope,
   backend: BackendId,
 ): Promise<DigestStoryMaterial | null> {
-  const path = storySessionPath(option.sessionId);
+  if (!visibleSessions.value.some((s) => s.id === option.sessionId)) return null;
+  const path = scope === "turn" ? [option.sessionId] : storySessionPath(option.sessionId);
   if (path.length === 0) return null;
   const messages = await loadStoryMessages(path, backend);
+  if (backend !== state.activeBackend) return null;
   const material = buildDigestStoryMaterial({
     sessionId: option.sessionId,
     storyRootId: option.storyRootId,
@@ -7279,14 +7390,16 @@ async function digestMaterialOf(
     messages,
     // The fork records let the builder trim each fork's copied prefix — the
     // parent's history is already counted once the root session is walked.
-    lineage: state.lineage,
+    lineage: Object.fromEntries(
+      path.map((id, index) => [id, state.lineage[id] ?? { parentId: path[index - 1] }]),
+    ),
     selectedTurnId: option.selectedTurnId,
     scope,
   });
   return material.turns.length > 0 ? material : null;
 }
 
-export interface DigestRequest {
+export interface DigestRequest extends DigestPreferences {
   /** Picked stories, in digest order (≤ MAX_DIGEST_STORIES). */
   stories: DigestStoryPick[];
   scope: DigestScope;
@@ -7304,7 +7417,13 @@ export interface DigestRequest {
 export async function startDigest(request: DigestRequest): Promise<boolean> {
   const backend = state.activeBackend;
   const generation = workspaceGeneration;
-  const stories = request.stories.slice(0, MAX_DIGEST_STORIES);
+  const picksAtStart = state.digestPicks;
+  const stories = request.stories;
+  if (stories.length > MAX_DIGEST_STORIES) {
+    state.actionError = t("state.digestPicksMaxed", { max: MAX_DIGEST_STORIES });
+    return false;
+  }
+  if (request.method === "custom" && !request.instructions?.trim()) return false;
   if (stories.length === 0) return false;
   state.digestDialogOpen = false;
   state.actionError = null;
@@ -7317,7 +7436,7 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
     if (material) materials.push(material);
     else empty.push(story.title);
   }
-  if (materials.length === 0) {
+  if (empty.length) {
     state.actionError = t("state.digestNoTurns", { titles: empty.join(listSep.value) });
     return false;
   }
@@ -7327,7 +7446,9 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
   const first = stories[0];
   if (!first) return false;
   const anchorSessionId = first.sessionId;
-  const anchorMessageId = messageIdOfTurnKey(first.selectedTurnId);
+  const anchorMessageId = first.selectedTurnId?.startsWith(`${anchorSessionId}:`)
+    ? first.selectedTurnId.slice(anchorSessionId.length + 1)
+    : null;
   const directory =
     state.sessions.find((session) => session.id === anchorSessionId)?.directory ?? "";
   if (backend !== state.activeBackend || generation !== workspaceGeneration) return false;
@@ -7344,7 +7465,7 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
   }
   // The selection is consumed: the floating bar disarms so canvas clicks
   // select again, and the digest's own ✦ card is the surface from here.
-  cancelDigestPicks();
+  if (picksAtStart === state.digestPicks) cancelDigestPicks();
   const group: DigestGroup = reactive({
     id: `digest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     backend,
@@ -7359,24 +7480,29 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
     text: "",
     error: null,
     versions: [],
-    settings: { model: request.model ? { ...request.model } : null, length: request.length },
+    settings: {
+      model: request.model ? { ...request.model } : null,
+      length: request.length,
+      method: request.method ?? "synthesize",
+      instructions: request.instructions?.trim().slice(0, MAX_DIGEST_INSTRUCTIONS) ?? "",
+    },
   });
   digestGroups.push(group);
   persistDigest(group);
-  await runDigestSummary(group, materials);
+  await runDigestSummary(group, materials, generation);
   return true;
 }
 
 /**
  * Re-run a digest against its stories' current content. Each version is a
  * fresh fork — the earlier ones stay readable as history, exactly like a
- * round's summary versions. Sources that no longer resolve are dropped
- * with the reason on the record; a digest with no resolvable source left
- * fails instead of silently summarizing nothing.
+ * round's summary versions. Keep the previous result intact if a source
+ * has disappeared rather than silently changing the set under comparison.
  */
 export async function resummarizeDigest(groupId: string): Promise<void> {
   const group = digestGroups.find((item) => item.id === groupId);
-  if (!group || group.status === "running") return;
+  if (!group || group.status === "running" || group.backend !== state.activeBackend) return;
+  const generation = workspaceGeneration;
   state.actionError = null;
   const materials: DigestStoryMaterial[] = [];
   for (const source of group.sources) {
@@ -7390,12 +7516,11 @@ export async function resummarizeDigest(groupId: string): Promise<void> {
       group.scope,
       group.backend,
     );
+    if (generation !== workspaceGeneration || group.backend !== state.activeBackend) return;
     if (material) materials.push(material);
   }
-  if (materials.length === 0) {
-    group.status = "failed";
-    group.error = t("state.digestSourcesGone");
-    persistDigest(group);
+  if (materials.length === 0 || materials.length !== group.sources.length) {
+    state.actionError = t("state.digestSourcesGone");
     return;
   }
   let forked: SessionSummary;
@@ -7419,7 +7544,7 @@ export async function resummarizeDigest(groupId: string): Promise<void> {
   // not the ones the previous version read.
   group.sources = materials.map(sourceRecordOf);
   persistDigest(group);
-  await runDigestSummary(group, materials);
+  await runDigestSummary(group, materials, generation);
 }
 
 /**
@@ -7431,23 +7556,16 @@ export async function resummarizeDigest(groupId: string): Promise<void> {
 async function runDigestSummary(
   group: DigestGroup,
   materials: readonly DigestStoryMaterial[],
+  generation: number,
 ): Promise<void> {
   const summarySessionId = group.summarySessionId;
   if (!summarySessionId) return;
-  const generation = workspaceGeneration;
   group.status = "running";
   group.error = null;
-  const prompt = buildDigestPrompt(materials, group.settings.length, locale.value);
+  const prompt = buildDigestPrompt(materials, group.settings.length, locale.value, group.settings);
   try {
     try {
-      await window.awefork.renameSession(
-        group.backend,
-        summarySessionId,
-        t("state.digestSessionTitle", {
-          titles: group.sources.map((source) => truncate(source.title, 12)).join("/"),
-          time: digestStamp(group.createdAt),
-        }),
-      );
+      await window.awefork.renameSession(group.backend, summarySessionId, digestTitleOf(group));
     } catch {
       /* The digest does not depend on an optional title. */
     }
@@ -7474,7 +7592,7 @@ async function runDigestSummary(
     if (reply.status === "done") {
       group.text = reply.text;
       group.versions.push({
-        version: group.versions.length + 1,
+        version: (group.versions.at(-1)?.version ?? 0) + 1,
         sessionId: summarySessionId,
         createdAt: Date.now(),
         scope: group.scope,
@@ -7502,6 +7620,7 @@ async function runDigestSummary(
 
 /** Open / close the story-digest dialog (canvas toolbar entry). */
 export function setDigestDialogOpen(open: boolean): void {
+  if (open && !digestEnabled.value) return;
   state.digestDialogOpen = open;
   if (open) state.actionError = null;
 }

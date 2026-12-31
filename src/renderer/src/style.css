@@ -2550,19 +2550,21 @@ html[data-density="compact"] .sess-snips {
     var(--shadow-lift);
 }
 
-/* ✦ digest pick: the card's story sits in the armed selection. Lavender is
-   the digest family's color (the ✦ badge and source chips wear it); the
-   ring reads at a glance which stories the floating bar counts. */
+.turn:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-lift);
+}
+
+/* Multi-select: the card's exact turn sits in the selection. Lavender is the
+   summary family's color; the ring says which cards the toolbar counts. Kept
+   after :hover so the ring survives the pointer, and before the states
+   below (selected, running, hit, marked) so those keep their own ring — the
+   numbered chip still shows the pick. */
 .turn.digest-picked {
   border-color: var(--lavender);
   box-shadow:
     0 0 0 2px var(--lavender),
     var(--shadow-card);
-}
-
-.turn:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-lift);
 }
 
 /* "刚跑完" tint on the session tip right after a run settles. --recent-alpha
@@ -2583,6 +2585,15 @@ html[data-density="compact"] .sess-snips {
   border-color: var(--primary);
   box-shadow:
     0 0 0 4px var(--primary-soft),
+    var(--shadow-lift);
+}
+
+/* Selected AND picked: the active turn keeps its ring; lavender rides outside. */
+.turn.selected.digest-picked {
+  border-color: var(--primary);
+  box-shadow:
+    0 0 0 4px var(--primary-soft),
+    0 0 0 6px var(--lavender),
     var(--shadow-lift);
 }
 
@@ -2831,21 +2842,26 @@ html[data-density="compact"] .sess-snips {
   white-space: nowrap;
 }
 
-/* ── ✦ canvas digest pick (事后总结的画布点选) ────────────────────────
-   The armed selection's surfaces: the card's ✦ button (mirrored off the
-   left edge, where ＋ rides the right), the picked card's order badge, and
-   the floating bar that confirms the selection into the digest dialog. */
+/* ── canvas multi-select: exact turns, purple picks ───────────────────── */
+.viewport.picking {
+  cursor: crosshair;
+}
+.viewport.picking .turn {
+  cursor: pointer;
+}
+.viewport.panning .turn {
+  cursor: grabbing;
+}
 
-/* The card's story position in the digest, 1..4 — the pick order is the
-   order the summary reads the sources in. */
+/* Pick order stays on the card, outside its clipped controls. */
 .digest-order {
   flex: 0 0 auto;
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
+  width: 19px;
+  height: 19px;
   border-radius: 50%;
-  background: var(--lavender);
+  background: var(--lavender-deep);
   color: #fff;
   font-size: 10px;
   font-weight: 800;
@@ -2853,83 +2869,97 @@ html[data-density="compact"] .sess-snips {
 
 .digest-chip {
   position: absolute;
-  left: -16px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 30px;
-  height: 30px;
+  left: -13px;
+  top: 12px;
+  width: 25px;
+  height: 25px;
   border-radius: 50%;
-  background: linear-gradient(135deg, var(--lavender), var(--lavender-deep));
-  color: #fff;
+  border: 2px solid var(--bg);
+  background: var(--card);
+  color: var(--lavender-deep);
   display: grid;
   place-items: center;
-  font-size: 14px;
-  font-weight: 700;
-  box-shadow: 0 4px 10px rgba(124, 92, 246, 0.35);
-  border: 3px solid var(--bg);
-  z-index: 2;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 800;
+  box-shadow: 0 2px 7px rgba(122, 102, 214, 0.2);
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.88);
+  transition:
+    opacity 0.15s,
+    transform 0.15s,
+    background 0.15s;
+  z-index: 3;
 }
 
+.turn:hover .digest-chip,
+.turn.digest-picked .digest-chip,
+.digest-chip:focus-visible,
+.viewport.picking .digest-chip {
+  opacity: 1;
+  transform: scale(1);
+}
 .digest-chip:hover,
 .digest-chip.on {
-  transform: translateY(-50%) scale(1.1);
-}
-
-.digest-pick-bar {
-  position: absolute;
-  bottom: 18px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 40;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: var(--card);
-  border: 1px solid var(--lavender);
-  border-radius: 999px;
-  box-shadow: var(--shadow-card);
-  padding: 7px 9px 7px 16px;
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--ink);
-  white-space: nowrap;
-}
-
-.digest-pick-count {
-  color: var(--lavender-deep);
-}
-
-.digest-pick-cancel {
-  width: 22px;
-  height: 22px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--bg);
-  color: var(--ink-soft);
-  font-size: 12px;
-  font-weight: 800;
-  line-height: 1;
-}
-
-.digest-pick-cancel:hover {
-  color: var(--lavender-deep);
-  border-color: var(--lavender);
-  background: var(--lavender-soft);
-}
-
-.digest-pick-start {
-  border: 1px solid var(--lavender);
   background: var(--lavender);
-  border-radius: 999px;
-  padding: 5px 14px;
-  font-size: 12px;
-  font-weight: 800;
   color: #fff;
 }
+.digest-chip[aria-pressed="true"] {
+  background: var(--lavender);
+  color: #fff;
+}
+.digest-chip[aria-pressed="true"] .digest-order {
+  width: 21px;
+  height: 21px;
+  background: transparent;
+}
 
-.digest-pick-start:hover {
-  background: var(--lavender-deep);
-  border-color: var(--lavender-deep);
+.turn.box-candidate {
+  outline: 1px dashed var(--lavender-deep);
+  outline-offset: 4px;
+}
+.viewport.boxing,
+.viewport.boxing .turn {
+  cursor: crosshair;
+}
+.viewport.boxing .turn:hover {
+  transform: none;
+}
+.digest-marquee {
+  position: absolute;
+  z-index: 6;
+  pointer-events: none;
+  border: 1.5px solid var(--lavender-deep);
+  border-radius: 5px;
+  background: rgba(184, 167, 245, 0.16);
+}
+.edge.digest-link {
+  stroke: var(--lavender-deep);
+  stroke-width: 1.6;
+  stroke-dasharray: 4 4;
+  stroke-opacity: 0.7;
+}
+
+.select-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--glass);
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.select-btn:hover,
+.select-btn[aria-pressed="true"] {
+  color: var(--primary-deep);
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
 }
 
 .digest-summary-sources {
@@ -3395,6 +3425,10 @@ html[data-density="compact"] .sess-snips {
   gap: 8px;
 }
 
+.viewport.picking .canvas-tools {
+  bottom: 80px;
+}
+
 .zoom-ctl {
   display: flex;
   align-items: center;
@@ -3457,6 +3491,19 @@ html[data-density="compact"] .sess-snips {
   border-radius: 12px;
   overflow: hidden;
   cursor: pointer;
+}
+
+.viewport.picking .minimap {
+  bottom: 122px;
+}
+
+@container (max-width: 800px) {
+  .viewport.picking .canvas-tools {
+    bottom: 112px;
+  }
+  .viewport.picking .minimap {
+    display: none;
+  }
 }
 
 /* one transform carries the map's zoom (see mmLayerStyle); origin 0 0 keeps

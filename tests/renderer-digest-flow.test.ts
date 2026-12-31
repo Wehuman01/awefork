@@ -260,6 +260,34 @@ async function runDigest(
 }
 
 describe("story digests", () => {
+  it("sends two chosen turns from one conversation once each and saves their exact links", async () => {
+    const h = await bootState();
+    const stories = ["a-u2", "a-u1"].map((id) => ({
+      storyRootId: "sesA",
+      sessionId: "sesA",
+      selectedTurnId: `sesA:${id}`,
+      title: id,
+    }));
+    await runDigest(h, {
+      stories,
+      scope: "context",
+      model: { providerId: "demo", modelId: "check" },
+      length: "standard",
+      method: "verify",
+      instructions: "分别列出证据",
+    });
+    const saved = required(h.digestsSave.mock.calls.at(-1)?.[0]);
+    expect(saved.settings).toMatchObject({ method: "verify", instructions: "分别列出证据" });
+    expect(saved.versions[0]?.sources.map((s) => s.turnMessageId)).toEqual([
+      "sesA:a-u2",
+      "sesA:a-u1",
+    ]);
+    const sent = required(h.prompt.mock.calls.at(-1));
+    expect(sent[2].match(/甲的第一个回答/g)).toHaveLength(1);
+    expect(sent[2]).toContain("甲的第二个回答");
+    expect(sent[2]).toContain("分别列出证据");
+    expect(sent[3]).toMatchObject({ providerId: "demo", modelId: "check" });
+  });
   it("lists the parked stories as dialog options", async () => {
     const h = await bootState();
     expect(h.state.digestStoryOptions.value.map((option) => [option.tabId, option.title])).toEqual([

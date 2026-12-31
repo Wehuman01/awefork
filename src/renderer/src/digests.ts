@@ -36,8 +36,8 @@ export function digestRecordFromGroup(group: DigestGroup): DigestGroup {
     error: group.error,
     versions: group.versions.map(versionCopy),
     settings: {
+      ...group.settings,
       model: group.settings.model ? { ...group.settings.model } : null,
-      length: group.settings.length,
     },
   };
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   type DigestGroup,
+  MAX_DIGEST_SOURCES,
   normalizeDigestGroup,
   restoreDigestGroup,
 } from "../src/shared/digest-types";
@@ -54,6 +55,20 @@ function group(overrides: Record<string, unknown> = {}): Record<string, unknown>
 }
 
 describe("normalizeDigestGroup", () => {
+  it("preserves the scope, summary method and instructions when reopening a canvas digest", () => {
+    const settings = {
+      model: null,
+      length: "standard",
+      method: "compare",
+      instructions: "列出取舍",
+    };
+    const saved = normalizeDigestGroup(
+      group({ scope: "context", settings, versions: [{ sessionId: "s1", scope: "context" }] }),
+    );
+    expect(saved?.settings).toEqual(settings);
+    expect(saved?.scope).toBe("context");
+    expect(saved?.versions[0]?.scope).toBe("context");
+  });
   it("keeps a well-formed record", () => {
     const normalized = normalizeDigestGroup(group());
     expect(normalized).not.toBeNull();
@@ -104,7 +119,7 @@ describe("normalizeDigestGroup", () => {
   });
 
   it("bounds the source and version lists", () => {
-    const sources = Array.from({ length: 8 }, (_, i) => ({
+    const sources = Array.from({ length: MAX_DIGEST_SOURCES + 1 }, (_, i) => ({
       sessionId: `ses_${i}`,
       storyRootId: `root_${i}`,
       title: `故事${i}`,
@@ -113,8 +128,11 @@ describe("normalizeDigestGroup", () => {
       omittedTurns: 0,
       chars: 1,
     }));
-    const normalized = normalizeDigestGroup(group({ sources }));
-    expect(normalized?.sources).toHaveLength(4);
+    const normalized = normalizeDigestGroup(
+      group({ sources, versions: [{ sessionId: "v1", sources }] }),
+    );
+    expect(normalized?.sources).toHaveLength(MAX_DIGEST_SOURCES);
+    expect(normalized?.versions[0]?.sources).toEqual(normalized?.sources);
   });
 
   it("round-trips a live group through structuredClone", () => {

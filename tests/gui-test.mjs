@@ -206,7 +206,7 @@ try {
               fileBrowser: true,
               sessionOverview: true,
               parallelModels: true,
-              parallel: { digest: true },
+              canvasSelection: true,
             },
           }),
         )})`,
@@ -810,7 +810,7 @@ try {
   check("draft send forks a new branch onto the canvas", true);
 
   // 4d. Story digest dialog: the ✦ entry sits on the story-tab strip, opens
-  //     the picker with the parked stories, both scope options and the
+  //     the picker with the parked stories, the scope options and the
   //     summary controls; picking a story arms the start; Esc closes. The
   //     demo adapter parks one story, so the list shows that story.
   const digestEntry = await cdp.evaluate(`Boolean(document.querySelector(".story-tab-digest"))`);
@@ -819,88 +819,96 @@ try {
   await retry(() => cdp.evaluate(`document.querySelector(".story-tab-digest").click()`), 5000, "digest entry click");
   const digestDialog = await retry(async () => {
     const state = await cdp.evaluate(`({
-      open: Boolean(document.querySelector(".ddg")),
-      rows: document.querySelectorAll(".ddg-item").length,
-      scopes: document.querySelectorAll(".ddg-scope-option").length,
-      start: Boolean(document.querySelector(".ddg-start")),
+      open: Boolean(document.querySelector(".cs")),
+      rows: document.querySelectorAll(".cs-story-list > button").length,
+      scopes: document.querySelectorAll(".cs-scope .cs-segment button").length,
+      start: Boolean(document.querySelector(".cs-start")),
     })`);
-    if (!state.open || state.rows < 1 || state.scopes !== 2 || !state.start) {
+    if (!state.open || state.rows < 1 || state.scopes !== 3 || !state.start) {
       throw new Error(`digest dialog incomplete: ${JSON.stringify(state)}`);
     }
     return state;
   }, 5000, "digest dialog open");
   check(
-    "digest dialog lists the parked stories with both scopes",
+    "digest dialog lists the parked stories with all three scopes",
     true,
     JSON.stringify(digestDialog),
   );
 
-  await cdp.evaluate(`document.querySelector(".ddg-item").click()`);
+  await cdp.evaluate(`document.querySelector(".cs-story-list > button").click()`);
   const armed = await cdp.evaluate(`({
-    count: document.querySelector(".ddg-count")?.textContent ?? "",
-    startDisabled: document.querySelector(".ddg-start")?.disabled ?? true,
+    count: document.querySelector(".cs-count")?.textContent ?? "",
+    startDisabled: document.querySelector(".cs-start")?.disabled ?? true,
   })`);
   check("picking a story arms the digest", armed.startDisabled === false, JSON.stringify(armed));
 
   await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" });
   await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape" });
-  await retry(() => cdp.evaluate(`!document.querySelector(".ddg")`), 5000, "digest dialog closed");
+  await retry(() => cdp.evaluate(`!document.querySelector(".cs")`), 5000, "digest dialog closed");
   check("Esc closes the digest dialog", true);
 
-  // 4e. Canvas digest pick: the ✦ card chip arms the selection (the floating
-  //     bar counts it), re-picking the same story neither duplicates nor
-  //     reorders, a card click toggles its story back out, and the bar's
-  //     生成总结 opens the dialog on the canvas picks.
-  await retry(() => cdp.evaluate(`document.querySelector(".turn .digest-chip").click()`), 5000, "digest chip click");
+  // 4e. Canvas multi-select: the toolbar's 多选 button enters the mode, a
+  //     card's ✓ chip picks that exact turn (the toolbar counts it), the same
+  //     chip toggles it back out, an ordinary card click toggles too, and the
+  //     mode stays until it is exited explicitly.
+  await retry(() => cdp.evaluate(`document.querySelector(".select-btn").click()`), 5000, "multi-select entry click");
   const pickBar = await retry(async () => {
     const bar = await cdp.evaluate(`({
-      open: Boolean(document.querySelector(".digest-pick-bar")),
-      count: document.querySelector(".digest-pick-count")?.textContent ?? "",
+      open: Boolean(document.querySelector(".selection-toolbar")),
+      chips: document.querySelectorAll(".turn:not(.stub) .digest-chip").length,
     })`);
-    if (!bar.open) throw new Error("digest pick bar not up");
+    if (!bar.open || bar.chips < 1) throw new Error("selection toolbar not up");
     return bar;
-  }, 5000, "digest pick bar");
-  check(
-    "the ✦ chip arms the selection with a counting bar",
-    pickBar.count.includes("1"),
-    JSON.stringify(pickBar),
-  );
+  }, 5000, "selection toolbar");
+  check("多选 opens the selection toolbar over the canvas", true, JSON.stringify(pickBar));
 
-  // One story is one source: re-picking it is refused, the count stands.
-  await cdp.evaluate(`document.querySelector(".turn .digest-chip").click()`);
-  const stillOne = await cdp.evaluate(
-    `document.querySelector(".digest-pick-count")?.textContent ?? ""`,
-  );
-  check("re-picking the same story does not duplicate", stillOne.includes("1"), stillOne);
+  const pickedCount = () => cdp.evaluate(`document.querySelectorAll(".turn.digest-picked").length`);
+  const expectPicked = (expected, label) =>
+    retry(async () => {
+      const count = await pickedCount();
+      if (count !== expected) throw new Error(`expected ${expected} picked turns, saw ${count}`);
+    }, 5000, label);
 
-  // A card click while armed toggles the story out; the last removal
-  // disarms and the bar goes away.
-  await cdp.evaluate(`document.querySelector(".turn").click()`);
-  await retry(() => cdp.evaluate(`!document.querySelector(".digest-pick-bar")`), 5000, "digest pick disarmed");
-  check("clicking a card toggles its story out of the selection", true);
+  await retry(() => cdp.evaluate(`document.querySelector(".turn:not(.stub) .digest-chip").click()`), 5000, "digest chip click");
+  await expectPicked(1, "first pick");
+  const toolbarCount = await cdp.evaluate(`document.querySelector(".selection-count")?.textContent ?? ""`);
+  check("the ✓ chip picks the card's exact turn and the toolbar counts it", toolbarCount.includes("1"), toolbarCount);
 
-  await retry(() => cdp.evaluate(`document.querySelector(".turn .digest-chip").click()`), 5000, "digest re-arm");
-  await retry(() => cdp.evaluate(`document.querySelector(".digest-pick-start").click()`), 5000, "digest pick start");
+  // The same chip is a toggle: it removes the turn instead of duplicating it.
+  await cdp.evaluate(`document.querySelector(".turn:not(.stub) .digest-chip").click()`);
+  await expectPicked(0, "pick toggled off");
+  check("picking the same turn again removes it", true);
+
+  // An ordinary click toggles too; the mode outlives the last pick.
+  await cdp.evaluate(`document.querySelector(".turn:not(.stub)").click()`);
+  await expectPicked(1, "click pick");
+  await cdp.evaluate(`document.querySelector(".turn.digest-picked").click()`);
+  await expectPicked(0, "click toggled off");
+  const stillOpen = await cdp.evaluate(`Boolean(document.querySelector(".selection-toolbar"))`);
+  check("a card click toggles its turn and the mode stays with no picks", stillOpen === true);
+
+  await retry(() => cdp.evaluate(`document.querySelector(".turn:not(.stub) .digest-chip").click()`), 5000, "digest re-pick");
+  await retry(() => cdp.evaluate(`document.querySelector(".selection-primary").click()`), 5000, "AI summary click");
   const canvasDigest = await retry(async () => {
     const state = await cdp.evaluate(`({
-      open: Boolean(document.querySelector(".ddg")),
-      rows: document.querySelectorAll(".ddg-item").length,
+      open: Boolean(document.querySelector(".cs")),
+      rows: document.querySelectorAll(".cs-sources > span:not(.cs-empty)").length,
     })`);
     if (!state.open || state.rows < 1) throw new Error("canvas digest dialog incomplete");
     return state;
   }, 5000, "canvas digest dialog open");
   check(
-    "the bar's 生成总结 opens the dialog on the canvas picks",
+    "the toolbar's AI 总结 opens the dialog on the canvas picks",
     canvasDigest.rows >= 1,
     JSON.stringify(canvasDigest),
   );
   await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape" });
   await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape" });
-  await retry(() => cdp.evaluate(`!document.querySelector(".ddg")`), 5000, "canvas digest dialog closed");
+  await retry(() => cdp.evaluate(`!document.querySelector(".cs")`), 5000, "canvas digest dialog closed");
 
   // Leave the canvas clean for the sections below.
-  await retry(() => cdp.evaluate(`document.querySelector(".digest-pick-cancel").click()`), 5000, "digest pick cancel");
-  await retry(() => cdp.evaluate(`!document.querySelector(".digest-pick-bar")`), 5000, "digest pick bar gone");
+  await retry(() => cdp.evaluate(`document.querySelector(".selection-close").click()`), 5000, "multi-select exit");
+  await retry(() => cdp.evaluate(`!document.querySelector(".selection-toolbar")`), 5000, "selection toolbar gone");
 
   // 4b. File browser panel: the tabs switch the middle column and the
   //     sidebar, and the panel mounts with its states. The demo adapter has

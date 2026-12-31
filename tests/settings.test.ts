@@ -150,14 +150,14 @@ describe("normalizeSettings", () => {
     ).toBe(false);
   });
 
-  it("keeps the story-digest switch on by default and honors an explicit off", () => {
-    // The digest shipped as part of multi-model summarization, so its
-    // switch is the opt-out — the default is on, not the labs usual off.
-    expect(normalizeSettings({}).labs.parallel.digest).toBe(true);
-    expect(normalizeSettings({ labs: { parallel: { digest: false } } }).labs.parallel.digest).toBe(
-      false,
-    );
-    expect(normalizeSettings({ labs: { parallel: { digest: "off" } } }).labs.parallel.digest).toBe(
+  it("migrates the legacy digest opt-out to a standalone canvas preference", () => {
+    expect(normalizeSettings({}).labs.canvasSelection).toBe(true);
+    const parallel = { digest: false };
+    expect(normalizeSettings({ labs: { parallel } }).labs.canvasSelection).toBe(false);
+    expect(
+      normalizeSettings({ labs: { canvasSelection: true, parallel } }).labs.canvasSelection,
+    ).toBe(true);
+    expect(normalizeSettings({ labs: { parallel: { digest: "off" } } }).labs.canvasSelection).toBe(
       true,
     );
   });

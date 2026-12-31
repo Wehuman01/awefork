@@ -168,11 +168,73 @@ describe("buildDigestStoryMaterial — turn scope", () => {
     expect(material.turns.map((turn) => turn.messageId)).toEqual(["u_2"]);
   });
 
-  it("falls back to the latest turn when the parked turn is gone", () => {
+  it("does not silently substitute another turn when the selected row disappears", () => {
     const material = buildDigestStoryMaterial(
       input({ scope: "turn", selectedTurnId: "ses_0:u_gone" }),
     );
-    expect(material.turns.map((turn) => turn.messageId)).toEqual(["u_2"]);
+    expect(material.turns).toEqual([]);
+  });
+});
+
+describe("canvas summary context", () => {
+  it("includes only the prefix through the selected answer and cites shared history once", () => {
+    const sources = ["left", "right"].map((id) =>
+      buildDigestStoryMaterial(
+        input({
+          sessionId: id,
+          title: id,
+          scope: "context",
+          selectedTurnId: `${id}:answer`,
+          path: ["root", id],
+          lineage: { [id]: { parentId: "root", atMessageId: "base" } },
+          messages: {
+            root: [
+              user("base", "共同问题"),
+              assistant("orig", "共有上文"),
+              user("never", "父分支后续"),
+            ],
+            [id]: [
+              user(`copy-${id}`, "共同问题"),
+              assistant("copy", "共有上文"),
+              user("answer", "同一问题"),
+              assistant("reply", `${id}的回复`),
+              user("next", "后来的内容"),
+            ],
+          },
+        }),
+      ),
+    );
+    const text = buildDigestPrompt(sources, "standard", "zh", {
+      method: "verify",
+      instructions: "按证据排序",
+    });
+    expect(text.match(/共有上文/g)).toHaveLength(1);
+    expect(text).not.toMatch(/父分支后续|后来的内容/);
+    expect(text).toMatch(/left的回复[\s\S]*right的回复/);
+    expect(text).toContain("交叉验证");
+    expect(text).toContain("按证据排序");
+    expect(sources.map(sourceRecordOf).map((s) => s.turnMessageId)).toEqual([
+      "left:answer",
+      "right:answer",
+    ]);
+  });
+
+  it("honors empty-context forks and always retains the selected turn under budget pressure", () => {
+    const result = buildDigestStoryMaterial(
+      input({
+        sessionId: "child",
+        path: ["root", "child"],
+        selectedTurnId: "child:want",
+        scope: "context",
+        lineage: { child: { parentId: "root", context: "none" } },
+        messages: {
+          root: [user("secret", "不应带入")],
+          child: [user("big", "x".repeat(9000)), user("want", "需要"), user("later", "跳过")],
+        },
+      }),
+    );
+    expect(result.turns.map((t) => t.messageId)).toEqual(["want"]);
+    expect(result.omittedTurns).toBe(1);
   });
 });
 

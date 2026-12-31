@@ -5,7 +5,7 @@ import type { ModelChoice } from "./types.js";
  * One persisted after-the-fact digest (多故事事后总结的落盘记录).
  *
  * A digest is the retroactive sibling of a multi-model round: instead of
- * forking one prompt into several models, it summarizes up to four stories
+ * forking one prompt into several models, it summarizes turns or stories
  * the user already ran. Its summary session is a ✂ empty-context fork on
  * the first story's tree, so the canvas draws it with a ✦ card and the
  * pane reads it as a digest — which is what this record makes durable
@@ -16,22 +16,28 @@ import type { ModelChoice } from "./types.js";
  */
 
 /** Bounds that keep one record — and the sidecar — sane whatever arrives. */
-const MAX_SOURCES = 4;
+export const MAX_DIGEST_SOURCES = 12;
 const MAX_VERSIONS = 20;
 const MAX_TITLE = 256;
 const MAX_TEXT = 200_000;
 
-/** What each source story contributed: its whole record, or one turn. */
-export type DigestScope = "story" | "turn";
+/** A tab's story, an exact turn, or the branch history through that turn. */
+export type DigestScope = "story" | "turn" | "context";
+export const DIGEST_METHODS = ["synthesize", "verify", "compare", "custom"] as const;
+export const MAX_DIGEST_INSTRUCTIONS = 2000;
+export interface DigestPreferences {
+  method?: (typeof DIGEST_METHODS)[number];
+  instructions?: string;
+}
 
 export interface DigestStorySource {
   /** Session the story's chain ended on when the digest ran (the parked tip). */
   sessionId: string;
-  /** Story root — where a jump from the digest card lands. */
+  /** Root identifying the canvas tab that owns the source. */
   storyRootId: string;
   /** Story title at digest time; the label every list shows. */
   title: string;
-  /** The locked turn a "turn" scope read; null for a "story" scope. */
+  /** Exact sessionId:messageId for turn and context sources, null for whole stories. */
   turnMessageId: string | null;
   /** Turns included (1 for a "turn" scope). */
   turnCount: number;
@@ -71,10 +77,12 @@ export interface DigestGroup {
   text: string;
   error: string | null;
   versions: DigestVersion[];
-  settings: { model: ModelChoice | null; length: "brief" | "standard" };
+  settings: DigestPreferences & { model: ModelChoice | null; length: "brief" | "standard" };
 }
 
-const SCOPES = new Set(["story", "turn"]);
+function scope(value: unknown): DigestScope {
+  return value === "context" || value === "turn" ? value : "story";
+}
 const STATUSES = new Set(["running", "done", "failed", "unknown"]);
 
 function text(value: unknown, max: number, fallback = ""): string {
@@ -109,7 +117,7 @@ function storySource(value: unknown): DigestStorySource | null {
     sessionId: raw.sessionId.slice(0, 256),
     storyRootId: raw.storyRootId.slice(0, 256),
     title: text(raw.title, MAX_TITLE),
-    turnMessageId: nullableText(raw.turnMessageId, 256),
+    turnMessageId: nullableText(raw.turnMessageId, 513),
     turnCount: finiteNumber(raw.turnCount, 0),
     omittedTurns: finiteNumber(raw.omittedTurns, 0),
     chars: finiteNumber(raw.chars, 0),
@@ -124,13 +132,13 @@ function version(value: unknown): DigestVersion | null {
     version: finiteNumber(raw.version, 1),
     sessionId: raw.sessionId.slice(0, 256),
     createdAt: finiteNumber(raw.createdAt, 0),
-    scope: raw.scope === "turn" ? "turn" : "story",
+    scope: scope(raw.scope),
     sources: (Array.isArray(raw.sources) ? raw.sources : [])
       .flatMap((source) => {
         const record = storySource(source);
         return record ? [record] : [];
       })
-      .slice(0, MAX_SOURCES),
+      .slice(0, MAX_DIGEST_SOURCES),
   };
 }
 
@@ -158,11 +166,12 @@ export function normalizeDigestGroup(value: unknown): DigestGroup | null {
   if (typeof raw.id !== "string" || raw.id === "") return null;
   if (!isBackendId(raw.backend)) return null;
   if (typeof raw.anchorSessionId !== "string" || raw.anchorSessionId === "") return null;
-  const length =
-    raw.settings && typeof raw.settings === "object"
-      ? (raw.settings as Record<string, unknown>).length
-      : undefined;
+  if (!raw.settings || typeof raw.settings !== "object") return null;
+  const settings = raw.settings as Record<string, unknown>;
+  const { length } = settings;
   if (length !== "brief" && length !== "standard") return null;
+  const method = DIGEST_METHODS.find((item) => item === settings.method);
+  const instructions = text(settings.instructions, MAX_DIGEST_INSTRUCTIONS).trim();
   return {
     id: raw.id.slice(0, 128),
     backend: raw.backend,
@@ -170,13 +179,13 @@ export function normalizeDigestGroup(value: unknown): DigestGroup | null {
     anchorSessionId: raw.anchorSessionId,
     anchorMessageId: nullableText(raw.anchorMessageId, 256),
     createdAt: finiteNumber(raw.createdAt, 0),
-    scope: raw.scope === "turn" ? "turn" : "story",
+    scope: scope(raw.scope),
     sources: (Array.isArray(raw.sources) ? raw.sources : [])
       .flatMap((source) => {
         const record = storySource(source);
         return record ? [record] : [];
       })
-      .slice(0, MAX_SOURCES),
+      .slice(0, MAX_DIGEST_SOURCES),
     summarySessionId: nullableText(raw.summarySessionId, 256),
     status: STATUSES.has(raw.status as string) ? (raw.status as DigestGroup["status"]) : "unknown",
     text: text(raw.text, MAX_TEXT),
@@ -186,10 +195,12 @@ export function normalizeDigestGroup(value: unknown): DigestGroup | null {
         const record = version(item);
         return record ? [record] : [];
       })
-      .slice(0, MAX_VERSIONS),
+      .slice(-MAX_VERSIONS),
     settings: {
-      model: modelChoice((raw.settings as Record<string, unknown> | undefined)?.model),
+      model: modelChoice(settings.model),
       length,
+      ...(method ? { method } : {}),
+      ...(instructions ? { instructions } : {}),
     },
   };
 }

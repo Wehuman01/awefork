@@ -490,6 +490,13 @@
       >
         {{ menuMarked ? t("sidebar.menuUnmark") : t("sidebar.menuMark") }}
       </button>
+      <button
+        v-if="digestEnabled && menu.fromCanvas && menuTurn"
+        type="button"
+        role="menuitem"
+        class="ctx-menu-item"
+        @click="toggleSelectionFromMenu"
+      >{{ digestPickOrderOf(menuTurn.sessionId, menuTurn.id) ? t('canvas.digestRemove') : t('canvas.digestAdd') }}</button>
       <button type="button" role="menuitem" class="ctx-menu-item" @click="beginRename">{{
         t("sidebar.rename")
       }}</button>
@@ -869,6 +876,8 @@ import {
   createSession,
   deleteSession,
   deleteTag,
+  digestEnabled,
+  digestPickOrderOf,
   directorySessions,
   enterCompare,
   exportSessionAt,
@@ -902,6 +911,7 @@ import {
   tagColorPicked,
   tagsOf,
   takeSessionMenuRequest,
+  toggleDigestPick,
   togglePin,
   toggleTurnMark,
   turnGraph,
@@ -1381,6 +1391,12 @@ function toggleMarkFromMenu(): void {
   if (!node) return;
   closeMenu();
   void toggleTurnMark(node);
+}
+
+function toggleSelectionFromMenu(): void {
+  const node = menuTurn.value;
+  closeMenu();
+  if (node) toggleDigestPick(node.sessionId, node.id);
 }
 
 // Canvas cards right-click into this same menu: they only know the session,

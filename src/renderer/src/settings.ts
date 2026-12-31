@@ -132,6 +132,9 @@ export interface Settings {
     fileBrowser: boolean;
     /** Multi-model parallel prompts: fork per model, read side by side, summarize. */
     parallelModels: boolean;
+    /** Turn selection works on existing answers, regardless of how they were sent. */
+    canvasSelection: boolean;
+    digestModel: ModelChoice | null;
     /**
      * The canvas session overview: the status pill above the branch canvas
      * and its floating panel of every agent's sessions.
@@ -148,13 +151,6 @@ export interface Settings {
       summaryLength: ParallelSummaryLength;
       /** Jump to the round's reading view when the round finishes. */
       autoOpenReading: boolean;
-      /**
-       * The after-the-fact digest (事后总结): summarize stories picked on
-       * the canvas with the ✦ buttons. On by default — it shipped as part
-       * of multi-model summarization, and the switch is the opt-out for
-       * users who only ever send rounds.
-       */
-      digest: boolean;
     };
     /**
      * Which of the overview pill's three counts are shown. A stat turned off
@@ -202,13 +198,14 @@ export const DEFAULT_SETTINGS: Settings = {
   labs: {
     fileBrowser: false,
     parallelModels: false,
+    canvasSelection: true,
+    digestModel: null,
     sessionOverview: false,
     parallel: {
       targets: [],
       summaryModel: null,
       summaryLength: "brief",
       autoOpenReading: false,
-      digest: true,
     },
     overview: { showRunning: true, showWaiting: true, showUnread: true },
   },
@@ -399,6 +396,11 @@ export function normalizeSettings(raw: unknown): Settings {
     labs: {
       fileBrowser: pickBool(labs.fileBrowser, d.labs.fileBrowser),
       parallelModels: pickBool(labs.parallelModels, d.labs.parallelModels),
+      canvasSelection: pickBool(
+        labs.canvasSelection,
+        pickBool(parallel.digest, d.labs.canvasSelection),
+      ),
+      digestModel: pickModelChoice(labs.digestModel),
       sessionOverview: pickBool(labs.sessionOverview, d.labs.sessionOverview),
       parallel: {
         targets: Array.isArray(parallel.targets)
@@ -414,7 +416,6 @@ export function normalizeSettings(raw: unknown): Settings {
           d.labs.parallel.summaryLength,
         ),
         autoOpenReading: pickBool(parallel.autoOpenReading, d.labs.parallel.autoOpenReading),
-        digest: pickBool(parallel.digest, d.labs.parallel.digest),
       },
       overview: {
         showRunning: pickBool(overview.showRunning, d.labs.overview.showRunning),

@@ -426,7 +426,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { TurnNode } from "../../../shared/canvas-graph";
-import type { DigestGroup } from "../../../shared/digest-types";
+import type { DigestGroup, DigestStorySource } from "../../../shared/digest-types";
 import { buildTurns, type Turn } from "../../../shared/turns";
 import type { ModelChoice, PromptAttachment, SessionSummary } from "../../../shared/types";
 import { dt } from "../digest-i18n";
@@ -459,6 +459,7 @@ import {
   interruptPanePrompt,
   isEmptyContext,
   isTurnMarked,
+  openDigestSource as openDigestSourceFromState,
   paneComposerModel,
   paneContextUsage,
   paneFollowsTip,
@@ -817,11 +818,13 @@ watch(
   },
   { immediate: true },
 );
-function openDigestSource(sessionId: string): Promise<void> {
+function openDigestSource(
+  source: Pick<DigestStorySource, "sessionId" | "turnMessageId">,
+): Promise<void> {
   // A source story is a story, not a digest surface: its pane reads as the
-  // conversation it is.
+  // conversation it is. Turn-aware sources land on the exact answer.
   showDigestResults.value = false;
-  return selectSession(sessionId);
+  return openDigestSourceFromState(source);
 }
 function resummarizeCurrentDigest(): void {
   const group = digestGroup.value;

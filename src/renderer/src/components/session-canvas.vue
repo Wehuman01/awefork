@@ -2,7 +2,7 @@
   <main
     ref="viewportEl"
     class="viewport"
-    :class="{ panning, 'path-drag-over': pathDragOver }"
+    :class="{ panning, 'path-drag-over': pathDragOver, picking: store.digestPicking, boxing: marquee }"
     @wheel="onWheel"
     @mousedown="onMouseDown"
     @dragover.prevent="onPathDragOver"
@@ -99,6 +99,12 @@
             marker-end="url(#parallel-summary-arrow)"
           />
         </g>
+        <g v-for="links in digestSummaryViews" :key="`digest:${links.node.id}`" aria-hidden="true">
+          <path
+            v-for="link in links.paths" :key="link.id" :d="link.path"
+            class="edge parallel-link digest-link" marker-end="url(#parallel-summary-arrow)"
+          />
+        </g>
         <path v-if="draftEdge" :d="draftEdge.path" class="edge draft-edge" />
       </svg>
 
@@ -118,14 +124,15 @@
           waiting: isNodeWaiting(node),
           recent: isNodeRecent(node),
           stub: node.kind === 'stub',
-          dimmed: cmpRole(node) ? cmpRole(node) === 'dim' : isDimmed(node),
+          dimmed: cmpRole(node) ? cmpRole(node) === 'dim' : !store.digestPicking && !marquee && isDimmed(node),
           descendant: isSubtreeNode(node),
           hit: searchHitIds.has(node.id),
           marked: isTurnMarked(node.id),
           'cmp-l': cmpRole(node) === 'l',
           'cmp-r': cmpRole(node) === 'r',
           'cmp-anchor': cmpRole(node) === 'anchor',
-          'digest-picked': digestPickOrderOf(node.sessionId) > 0,
+          'digest-picked': digestPickOrderOf(node.sessionId, node.id) > 0,
+          'box-candidate': boxIds.has(node.id),
           pickable: pickArmed,
           'drop-on': isDropTarget(node),
         }"
@@ -136,7 +143,7 @@
           '--recent-alpha': recentAlpha(node),
         }"
         @mousedown.stop
-        @click="selectNode(node)"
+        @click="selectNode(node, $event)"
         @contextmenu.prevent="
           requestSessionMenu(
             node.sessionId,
@@ -194,21 +201,20 @@
         >
           ＋
         </button>
-        <!-- ✦ arms the digest selection with this card's story. The digest
-             is the retroactive sibling of a multi-model round, so it rides
-             the same labs switch plus its own opt-out row. -->
         <button
-          v-if="digestEnabled"
+          v-if="digestEnabled && node.kind === 'turn' && !pickArmed"
           type="button"
           class="digest-chip"
-          :class="{ on: digestPickOrderOf(node.sessionId) > 0 }"
-          :title="t('canvas.digestPickTitle')"
-          @click.stop="armDigestPick(node.sessionId, node.kind === 'turn' && node.messageId ? node.id : null)"
-        >✦</button>
+          :aria-pressed="!!digestPickOrderOf(node.sessionId, node.id)"
+          :title="digestPickOrderOf(node.sessionId, node.id) ? t('canvas.digestRemove') : t('canvas.digestAdd')"
+          @click.stop="toggleDigestPick(node.sessionId, node.id)"
+        >
+          <span v-if="digestPickOrderOf(node.sessionId, node.id)" class="digest-order">{{ digestPickOrderOf(node.sessionId, node.id) }}</span>
+          <span v-else aria-hidden="true">✓</span>
+        </button>
         <template v-if="node.kind === 'turn'">
           <div class="turn-head">
             <span class="avatar user">🍑</span>
-            <span v-if="digestPickOrderOf(node.sessionId) > 0" class="digest-order" :title="t('canvas.digestPicked')">{{ digestPickOrderOf(node.sessionId) }}</span>
             <span class="turn-title" :title="node.title">{{ node.title }}</span>
             <span v-if="isParallelSummary(node)" class="parallel-summary-badge">✦ {{ t("canvas.parallelSummary") }} v{{ parallelSummaryVersion(node) }}</span>
             <span v-else-if="isDigestSummary(node)" class="digest-summary-badge">✦ {{ t("canvas.digestSummary") }} v{{ digestSummaryVersion(node) }}</span>
@@ -256,18 +262,18 @@
               :key="source.node.id"
               type="button"
               :title="t('canvas.parallelOpenSource', { model: source.label })"
-              @click.stop="selectNode(source.node)"
+              @click.stop="selectTurn(source.node, { focusCanvas: true })"
             >{{ source.label }}</button>
           </div>
           <div v-if="digestSummaryOf(node)" class="digest-summary-sources">
             <span>{{ t("canvas.digestSources") }}</span>
             <button
-              v-for="source in digestSummaryOf(node)?.sources ?? []"
-              :key="source.sessionId"
+              v-for="(source, index) in digestSummaryOf(node)?.sources ?? []"
+              :key="source.turnMessageId ?? source.sessionId"
               type="button"
               :title="t('canvas.digestOpenSource', { title: source.title })"
-              @click.stop="openDigestSource(source.storyRootId)"
-            >{{ source.title }}</button>
+              @click.stop="openDigestSource(source)"
+            >{{ index + 1 }} · {{ source.title }}</button>
           </div>
           <div class="turn-foot">
             <span
@@ -480,7 +486,8 @@
     </div>
     <div v-if="store.loadingMessages" class="canvas-loading">{{ t("canvas.layingOut") }}</div>
 
-    <div class="canvas-status">
+    <div v-if="marquee" class="digest-marquee" :style="boxStyle"></div>
+    <div v-if="!store.digestPicking" class="canvas-status">
       {{ t("canvas.status", { nodes: graph.nodes.length, sessions: sequenceCount, forks: forkCount }) }}
     </div>
 
@@ -498,15 +505,19 @@
       <span>{{ t("canvas.pickBanner", { title: pickFromTitle }) }}</span>
       <button type="button" :title="t('canvas.cancelEsc')" @click="cancelComparePick()">✕</button>
     </div>
-    <!-- Armed digest selection (事后总结的画布点选): the stories picked with
-         the ✦ card buttons. Sits outside .world like the pick banner, and
-         stops mousedown so working the bar never starts a pan. -->
-    <div v-if="digestEnabled && store.digestPicks.length > 0" class="digest-pick-bar" @mousedown.stop>
-      <span class="digest-pick-count">{{ t("canvas.digestPickCount", { n: store.digestPicks.length, max: MAX_DIGEST_STORIES }) }}</span>
-      <button type="button" class="digest-pick-cancel" :title="t('canvas.cancelEsc')" @click="cancelDigestPicks()">✕</button>
-      <button type="button" class="digest-pick-start" @click="setDigestDialogOpen(true)">{{ t("canvas.digestPickStart") }}</button>
-    </div>
+    <SelectionToolbar v-if="store.digestPicking" @select-all="selectAnswers" />
     <div class="canvas-tools">
+      <button
+        v-if="digestEnabled && !pickArmed" type="button" class="select-btn"
+        :aria-pressed="store.digestPicking"
+        :title="store.digestPicking ? t('canvas.digestExit') : t('canvas.digestPickTitle', {mod: modKey})"
+        @click="store.digestPicking ? cancelDigestPicks() : beginDigestPicks()"
+      >
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="13" height="13" rx="3" stroke-dasharray="3 2" />
+          <path d="m4.5 8 2.3 2.3L11.5 5.5" />
+        </svg>{{ t('canvas.multiSelect') }}
+      </button>
       <div class="zoom-ctl">
         <button type="button" :disabled="scale <= ZOOM_MIN + 0.001" @click="zoomBy(0.85)">−</button>
         <span>{{ Math.round(scale * 100) }}%</span>
@@ -558,14 +569,16 @@ import type { DigestStorySource } from "../../../shared/digest-types";
 import type { ModelChoice } from "../../../shared/types";
 import { openLocalAttachmentPreview } from "../attachment-preview";
 import { type DraftAttachment, readAttachmentsBound } from "../attachments";
+import { digestLinkPath, type SelectionPoint, turnsInBox } from "../canvas-selection";
 import { flashNotice, isPathDrag, readPathDrop } from "../files";
 import { formatDuration, formatTokens } from "../format";
 import { t } from "../i18n";
 import { joinPaths } from "../path-insert";
+import { modKey } from "../platform-key";
 import { MAX_PARALLEL_TARGETS, settings } from "../settings";
 import {
   activeChain,
-  armDigestPick,
+  beginDigestPicks,
   cancelComparePick,
   cancelDigestPicks,
   cardHeights,
@@ -579,6 +592,7 @@ import {
   digestPickOrderOf,
   dismissDraft,
   enterCompare,
+  exitCompare,
   forkedFromSelection,
   hideDraft,
   insertDraftText,
@@ -586,17 +600,18 @@ import {
   isTurnDelete,
   isTurnMarked,
   MAX_DIGEST_STORIES,
+  openDigestSource,
   openDraft,
   parallelGroups,
   recentAlphaFor,
   requestSessionMenu,
   retryNode,
+  selectDigestTurns,
   selectSession,
   selectTurn,
   sendDraft,
   sendDraftParallel,
   setActiveCanvasTabView,
-  setDigestDialogOpen,
   setDraftAttachments,
   setDraftContextMode,
   setDraftModel,
@@ -615,6 +630,7 @@ import BranchDigest from "./branch-digest.vue";
 import MarksPanel from "./marks-panel.vue";
 import ModelPicker from "./model-picker.vue";
 import ParallelModelDialog from "./parallel-model-dialog.vue";
+import SelectionToolbar from "./selection-toolbar.vue";
 import SessionOverviewPanel from "./session-overview-panel.vue";
 import SessionOverviewTrigger from "./session-overview-trigger.vue";
 import StorySearch from "./story-search.vue";
@@ -625,6 +641,24 @@ const scale = ref(1);
 const tx = ref(0);
 const ty = ref(0);
 const panning = ref(false);
+const marquee = ref<{
+  start: SelectionPoint;
+  end: SelectionPoint;
+  ids: string[];
+  prior: string[];
+  moved: boolean;
+} | null>(null);
+const boxIds = computed(() => new Set(marquee.value?.ids ?? []));
+const boxStyle = computed(() => {
+  const box = marquee.value;
+  if (!box) return {};
+  return {
+    left: `${Math.min(box.start.x, box.end.x)}px`,
+    top: `${Math.min(box.start.y, box.end.y)}px`,
+    width: `${Math.abs(box.end.x - box.start.x)}px`,
+    height: `${Math.abs(box.end.y - box.start.y)}px`,
+  };
+});
 let loadingAnchorId: string | null = null;
 let loadingAnchorFrame: number | null = null;
 
@@ -808,16 +842,13 @@ function parallelSummaryVersion(node: TurnNode): number | null {
 }
 
 // ── ✦ digest summary cards (事后总结) ─────────────────────────────────
-// The same card decoration a round's summary gets, for digests: the first
-// turn of each version's summary session carries the ✦ badge and the
-// version's source stories as jump buttons. Unlike a round, the sources
-// live in other stories — off this canvas — so there are no link edges to
-// draw; the jumps are the connection.
+// Connect exact turns on this canvas. Sources on other tabs still have jump buttons.
 
 interface DigestSummaryLinks {
   node: TurnNode;
   version: number;
   sources: DigestStorySource[];
+  paths: { id: string; path: string }[];
 }
 
 const digestSummaryViews = computed<DigestSummaryLinks[]>(() => {
@@ -831,7 +862,11 @@ const digestSummaryViews = computed<DigestSummaryLinks[]>(() => {
       if (!summaryMessage) continue;
       const summaryNode = nodeById.value.get(`${version.sessionId}:${summaryMessage.id}`);
       if (!summaryNode) continue;
-      result.push({ node: summaryNode, version: version.version, sources: version.sources });
+      const paths = version.sources.flatMap((source) => {
+        const node = source.turnMessageId && nodeById.value.get(source.turnMessageId);
+        return node ? [{ id: node.id, path: digestLinkPath(node, summaryNode) }] : [];
+      });
+      result.push({ node: summaryNode, version: version.version, sources: version.sources, paths });
     }
   }
   return result;
@@ -851,11 +886,6 @@ function isDigestSummary(node: TurnNode): boolean {
 
 function digestSummaryVersion(node: TurnNode): number | null {
   return digestSummaryOf(node)?.version ?? null;
-}
-
-/** Jump to a source story: its root opens the whole story on the canvas. */
-function openDigestSource(sessionId: string): void {
-  void selectSession(sessionId);
 }
 
 // ── active path: the selected turn's lineage back to the story's root ──
@@ -999,6 +1029,8 @@ const edgesWithPoints = computed<DrawnEdge[]>(() =>
     const from = nodeById.value.get(edge.from);
     const to = nodeById.value.get(edge.to);
     if (!from || !to) return [];
+    // The exact source link already draws the anchor's fork into this summary.
+    if (digestSummaryByNode.value.get(to.id)?.paths.some((link) => link.id === from.id)) return [];
     const x1 = from.x + NODE_WIDTH;
     const y1 = from.y + from.height / 2;
     const x2 = to.x;
@@ -1111,7 +1143,13 @@ const draftEdge = computed(() => {
   return { path: `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}` };
 });
 
-function selectNode(node: TurnNode): void {
+function selectNode(node: TurnNode, event: MouseEvent): void {
+  // The modifier always means selection, even when a comparison pick is armed.
+  if (digestEnabled.value && (event.metaKey || event.ctrlKey) && node.kind === "turn") {
+    if (store.comparePickFrom || store.compare) exitCompare();
+    toggleDigestPick(node.sessionId, node.id);
+    return;
+  }
   // Armed pick mode: the next card from another session completes the pair.
   const from = store.comparePickFrom;
   if (from != null) {
@@ -1122,11 +1160,8 @@ function selectNode(node: TurnNode): void {
     void enterCompare(from, node.sessionId);
     return;
   }
-  // Armed digest selection: the click toggles the card's story in or out
-  // instead of selecting the turn — the same reroute compare's pick mode
-  // puts on this handler. Removing the last story disarms.
-  if (store.digestPicks.length > 0) {
-    toggleDigestPick(node.sessionId, node.kind === "turn" && node.messageId ? node.id : null);
+  if (digestEnabled.value && store.digestPicking) {
+    if (node.kind === "turn") toggleDigestPick(node.sessionId, node.id);
     return;
   }
   void selectTurn(node);
@@ -1273,8 +1308,52 @@ function removeNode(node: TurnNode): void {
 // pointer drag can be live at a time, and an unmount mid-drag must drop them.
 let activeDrag: { move: (event: MouseEvent) => void; up: () => void } | null = null;
 
+function selectAnswers(): void {
+  selectDigestTurns(
+    graph.value.nodes.filter((node) => node.kind === "turn").map((node) => node.id),
+  );
+}
+
 function onMouseDown(event: MouseEvent): void {
   if (event.button !== 0) return;
+  if (event.shiftKey && digestEnabled.value) {
+    event.preventDefault();
+    if (store.comparePickFrom || store.compare) exitCompare();
+    beginDigestPicks();
+    const rect = viewportEl.value?.getBoundingClientRect();
+    if (!rect) return;
+    const start = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const prior = store.digestPicks
+      .map((pick) => pick.selectedTurnId)
+      .filter((id): id is string => id !== null);
+    marquee.value = { start, end: start, ids: [], prior, moved: false };
+    const move = (moveEvent: MouseEvent): void => {
+      const box = marquee.value;
+      if (!box) return;
+      const end = { x: moveEvent.clientX - rect.left, y: moveEvent.clientY - rect.top };
+      if (Math.abs(end.x - box.start.x) + Math.abs(end.y - box.start.y) < 5 && !box.moved) return;
+      box.moved = true;
+      box.end = end;
+      box.ids = turnsInBox(
+        graph.value.nodes,
+        { scale: scale.value, tx: tx.value, ty: ty.value },
+        box.start,
+        end,
+      ).map((node) => node.id);
+      const wanted = [...new Set([...prior, ...box.ids])].slice(0, MAX_DIGEST_STORIES);
+      selectDigestTurns(wanted);
+    };
+    const up = (): void => {
+      marquee.value = null;
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      activeDrag = null;
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+    activeDrag = { move, up };
+    return;
+  }
   loadingAnchorId = null;
   userAdjustedView = true;
   overviewProvisional = false;

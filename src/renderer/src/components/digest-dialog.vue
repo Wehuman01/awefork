@@ -1,102 +1,70 @@
 <template>
   <Teleport to="body">
-    <div v-if="store.digestDialogOpen" class="ddg-backdrop" @mousedown="setDigestDialogOpen(false)">
-      <section
-        class="ddg"
-        role="dialog"
-        aria-modal="true"
-        :aria-label="dt('title')"
-        @mousedown.stop
-      >
-        <header class="ddg-head">
-          <strong>{{ dt("title") }}</strong>
-          <span class="ddg-count" :title="dt('maxed', { max })">
-            {{ dt("count", { n: selectionCount, max }) }}
-          </span>
-          <button type="button" class="ddg-close" :title="t('settings.close')" @click="setDigestDialogOpen(false)">✕</button>
+    <div v-if="store.digestDialogOpen" class="cs-backdrop" @mousedown.self="close">
+      <section class="cs" role="dialog" aria-modal="true" :aria-label="dt('title')" @mousedown.stop @keydown.esc.stop.prevent="close">
+        <header class="cs-head">
+          <span class="cs-spark">✦</span>
+          <div><strong>{{ dt('title') }}</strong><p>{{ canvasMode ? dt('canvasHint') : dt('storyHint') }}</p></div>
+          <span class="cs-count">{{ selectionCount }} / {{ max }}</span>
+          <button type="button" class="cs-close" :aria-label="t('settings.close')" @click="close">✕</button>
         </header>
-        <p class="ddg-hint">{{ canvasMode ? dt("pickedHint") : dt("hint") }}</p>
-        <div class="ddg-list">
-          <!-- Canvas mode: the stories picked on the canvas, in pick order.
-               Read-only on purpose — the canvas is where the selection is
-               edited; this list is the confirmation of what was chosen. -->
-          <div v-for="(pick, index) in canvasPicks" :key="pick.storyRootId" class="ddg-item on">
-            <span class="ddg-main">
-              <span class="ddg-name">{{ pick.title }}</span>
-            </span>
-            <span class="ddg-check" :title="dt('count', { n: index + 1, max })">{{ index + 1 }}</span>
-          </div>
-          <template v-if="!canvasMode">
-            <button
-              v-for="option in options"
-              :key="option.tabId"
-              type="button"
-              class="ddg-item"
-              :class="{ on: isPicked(option.tabId) }"
-              :disabled="!isPicked(option.tabId) && atMax"
-              :title="!isPicked(option.tabId) && atMax ? dt('maxed', { max }) : option.title"
-              @click="toggle(option.tabId)"
-            >
-              <span class="ddg-main">
-                <span class="ddg-name">{{ option.title }}</span>
-                <span class="ddg-sub">{{ subOf(option) }}</span>
-              </span>
-              <!-- The position the story holds in the digest, not just a tick:
-                   the send order is what the reader sees as 1/4, 2/4, … -->
-              <span v-if="orderOf(option.tabId) > 0" class="ddg-check" :title="dt('count', { n: orderOf(option.tabId), max })">{{ orderOf(option.tabId) }}</span>
-            </button>
-            <p v-if="options.length === 0" class="ddg-empty">{{ dt("empty") }}</p>
-          </template>
+        <div class="cs-sources" :aria-label="dt('sources')">
+          <span v-for="(pick, index) in picks" :key="sourceKey(pick)" :title="pick.title">
+            <b>{{ index + 1 }}</b>{{ pick.title }}
+          </span>
+          <span v-if="!picks.length" class="cs-empty">{{ dt('noSources') }}</span>
         </div>
-        <fieldset class="ddg-scope">
-          <legend class="ddg-scope-label">{{ dt("scopeLabel") }}</legend>
-          <button
-            type="button"
-            class="ddg-scope-option"
-            :class="{ on: scope === 'story' }"
-            :aria-pressed="scope === 'story'"
-            @click="scope = 'story'"
+        <p v-if="!canvasMode" class="cs-hint">{{ dt('storyHint') }}</p>
+        <div v-if="!canvasMode" class="cs-story-list">
+          <button v-for="option in options" :key="option.tabId" type="button"
+            :class="{on: isPicked(option.tabId)}" :disabled="!isPicked(option.tabId) && selectionCount >= max"
+            @click="toggle(option.tabId)"
           >
-            <strong>{{ dt("scopeStory") }}</strong>
-            <span>{{ dt("scopeStoryHint") }}</span>
+            <span class="cs-story-num">{{ orderOf(option.tabId) || '·' }}</span>
+            <span><strong>{{ option.title }}</strong><small v-if="subOf(option)">{{ subOf(option) }}</small></span>
           </button>
-          <button
-            type="button"
-            class="ddg-scope-option"
-            :class="{ on: scope === 'turn' }"
-            :aria-pressed="scope === 'turn'"
-            @click="scope = 'turn'"
-          >
-            <strong>{{ dt("scopeTurn") }}</strong>
-            <span>{{ dt("scopeTurnHint") }}</span>
-          </button>
-        </fieldset>
-        <footer class="ddg-summary">
-          <div class="ddg-summary-row">
-            <span class="ddg-summary-label">{{ dt("summaryModel") }}</span>
-            <ModelPicker
-              :model-value="model"
-              :models="store.models"
-              :favorite-models="store.favoriteModels"
-              :recent-models="store.recentModels"
-              :title="dt('summaryModel')"
-              @update:model-value="model = $event"
-              @toggle-favorite="toggleFavorite"
-            />
+          <p v-if="!options.length" class="cs-empty">{{ dt('empty') }}</p>
+        </div>
+        <div class="cs-scope">
+          <span>{{ dt('scopeLabel') }}</span>
+          <div class="cs-segment">
+            <button type="button" :class="{on: scope==='turn'}" :aria-pressed="scope==='turn'" @click="scope='turn'">{{ dt('scopeTurn') }}</button>
+            <button type="button" :class="{on: scope==='context'}" :aria-pressed="scope==='context'" @click="scope='context'">{{ dt('scopeContext') }}</button>
+            <button v-if="!canvasMode" type="button" :class="{on: scope==='story'}" :aria-pressed="scope==='story'" @click="scope='story'">{{ dt('scopeStory') }}</button>
           </div>
-          <div class="ddg-summary-row">
-            <span class="ddg-summary-label">{{ dt("lengthLabel") }}</span>
-            <span class="ddg-length">
-              <button type="button" :class="{ on: length === 'brief' }" @click="length = 'brief'">{{ dt("lengthBrief") }}</button>
-              <button type="button" :class="{ on: length === 'standard' }" @click="length = 'standard'">{{ dt("lengthStandard") }}</button>
-            </span>
+          <small>{{ scope === 'context' ? dt('contextHint') : scope === 'story' ? dt('scopeStoryHint') : dt('scopeTurnHint') }}</small>
+        </div>
+        <div class="cs-methods" role="group" :aria-label="dt('methodLabel')">
+          <button v-for="method in methods" :key="method.id" type="button"
+            :class="{on: mode===method.id}" :aria-pressed="mode===method.id"
+            :title="method.hint" @click="mode=method.id"
+          ><span aria-hidden="true">{{ method.icon }}</span>{{ method.label }}</button>
+        </div>
+        <label class="cs-instructions">
+          <span>{{ mode === 'custom' ? dt('instructionsRequired') : dt('instructions') }}</span>
+          <textarea v-model="instructions" rows="3" maxlength="2000"
+            :placeholder="dt('instructionsPlaceholder')" @keydown.esc.stop="close"
+          ></textarea>
+          <small>{{ mode === 'custom' ? dt('customHint') : dt('instructionsHint') }}</small>
+        </label>
+        <div class="cs-model">
+          <span>{{ dt('summaryModel') }}</span>
+          <ModelPicker :model-value="model" :models="store.models" :favorite-models="store.favoriteModels"
+            :recent-models="store.recentModels" :title="dt('summaryModel')"
+            @update:model-value="model=$event" @toggle-favorite="toggleFavorite"
+          />
+        </div>
+        <div class="cs-length">
+          <span>{{ dt('lengthLabel') }}</span>
+          <div class="cs-segment">
+            <button type="button" :class="{on: length==='brief'}" :aria-pressed="length==='brief'" @click="length='brief'">{{ dt('lengthBrief') }}</button>
+            <button type="button" :class="{on: length==='standard'}" :aria-pressed="length==='standard'" @click="length='standard'">{{ dt('lengthStandard') }}</button>
           </div>
-          <button
-            type="button"
-            class="ddg-start"
-            :disabled="selectionCount === 0 || running"
-            @click="start"
-          >{{ dt("start") }}</button>
+        </div>
+        <footer class="cs-foot">
+          <span>{{ dt('destination', {title: destination}) }}</span>
+          <button type="button" @click="close">{{ dt('cancel') }}</button>
+          <button type="button" class="cs-start" :disabled="!canStart" @click="start">{{ dt('start') }}</button>
         </footer>
       </section>
     </div>
@@ -105,11 +73,12 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import type { DigestScope } from "../../../shared/digest-types";
 import type { ModelChoice } from "../../../shared/types";
 import { dt } from "../digest-i18n";
 import { t } from "../i18n";
 import {
-  type DigestStoryOption,
+  defaultDigestModel,
   digestStoryOptions,
   MAX_DIGEST_STORIES,
   setDigestDialogOpen,
@@ -119,84 +88,86 @@ import {
 } from "../state";
 import ModelPicker from "./model-picker.vue";
 
-/** Window-local defaults: the model picker's own recent list carries the
- *  model memory across digests, so nothing here needs to persist. */
 const model = ref<ModelChoice | null>(null);
 const length = ref<"brief" | "standard">("standard");
-const scope = ref<"story" | "turn">("story");
+const scope = ref<DigestScope>("turn");
+const mode = ref<"synthesize" | "verify" | "compare" | "custom">("synthesize");
+const instructions = ref("");
 const picked = ref<string[]>([]);
 const running = ref(false);
-
-/**
- * Canvas-picked stories (the ✦ card buttons' armed selection). When the
- * dialog opens with picks armed it confirms those instead of offering the
- * tab list — the selection already happened on the canvas, and asking the
- * user to repeat it in a list would be a second, weaker version of the
- * same choice.
- */
-const canvasPicks = computed(() => store.digestPicks);
-const canvasMode = computed(() => canvasPicks.value.length > 0);
+const max = MAX_DIGEST_STORIES;
+const options = computed(() => digestStoryOptions.value);
+const picks = computed(() => store.digestPicks);
+const canvasMode = computed(() => store.digestPicking);
 const selectionCount = computed(() =>
-  canvasMode.value ? canvasPicks.value.length : picked.value.length,
+  canvasMode.value ? picks.value.length : picked.value.length,
 );
-
-// Esc closes while the dialog is up — the app-level handler owns the
-// canvas's own Esc surfaces, so this one is scoped to the dialog's lifetime.
+const canStart = computed(
+  () =>
+    selectionCount.value > 0 &&
+    !running.value &&
+    (mode.value !== "custom" || instructions.value.trim().length > 0),
+);
+const destination = computed(
+  () =>
+    picks.value[0]?.title ||
+    digestStoryOptions.value.find((o) => picked.value.includes(o.tabId))?.title ||
+    "",
+);
+const methods = computed(() => [
+  { id: "synthesize" as const, icon: "✧", label: dt("synthesize"), hint: dt("synthesizeHint") },
+  { id: "verify" as const, icon: "⌖", label: dt("verify"), hint: dt("verifyHint") },
+  { id: "compare" as const, icon: "⇄", label: dt("compare"), hint: dt("compareHint") },
+  { id: "custom" as const, icon: "✎", label: dt("custom"), hint: dt("customHint") },
+]);
+function sourceKey(pick: (typeof picks.value)[number]): string {
+  return pick.selectedTurnId ?? `${pick.sessionId}:${pick.storyRootId}`;
+}
+function close(): void {
+  setDigestDialogOpen(false);
+}
+function toggleFavorite(choice: ModelChoice): void {
+  void toggleFavoriteModel(choice);
+}
+function isPicked(id: string): boolean {
+  return picked.value.includes(id);
+}
+function toggle(id: string): void {
+  if (isPicked(id)) picked.value = picked.value.filter((item) => item !== id);
+  else if (picked.value.length < max) picked.value = [...picked.value, id];
+}
+function orderOf(id: string): number {
+  return picked.value.indexOf(id) + 1;
+}
+function subOf(option: (typeof options.value)[number]): string {
+  const tip = store.sessions.find((session) => session.id === option.sessionId);
+  return tip && tip.title !== option.title ? tip.title : "";
+}
 watch(
   () => store.digestDialogOpen,
-  (open, _wasOpen, onCleanup) => {
-    if (!open) {
+  (isOpen, _wasOpen, onCleanup) => {
+    if (!isOpen) {
+      // The summary runs on after the dialog closes; a later visit starts fresh.
       picked.value = [];
+      running.value = false;
       return;
     }
+    model.value = defaultDigestModel.value;
+    scope.value = canvasMode.value ? "context" : "story";
+    // Esc closes from wherever focus is — the trigger button stays focused.
     window.addEventListener("keydown", onKeydown);
     onCleanup(() => window.removeEventListener("keydown", onKeydown));
   },
 );
-
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === "Escape") setDigestDialogOpen(false);
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  setDigestDialogOpen(false);
 }
-
-const options = computed(() => digestStoryOptions.value);
-const max = MAX_DIGEST_STORIES;
-const atMax = computed(() => picked.value.length >= max);
-
-function isPicked(tabId: string): boolean {
-  return picked.value.includes(tabId);
-}
-
-/** 1-based position in the digest; 0 when the story is not picked. */
-function orderOf(tabId: string): number {
-  const index = picked.value.indexOf(tabId);
-  return index < 0 ? 0 : index + 1;
-}
-
-/** The parked session, when the story's chain ends somewhere other than its root. */
-function subOf(option: DigestStoryOption): string {
-  const tip = store.sessions.find((session) => session.id === option.sessionId);
-  if (!tip || tip.title === option.title) return "";
-  return tip.title;
-}
-
-function toggle(tabId: string): void {
-  const index = picked.value.indexOf(tabId);
-  if (index >= 0) {
-    picked.value = picked.value.filter((id) => id !== tabId);
-    return;
-  }
-  if (atMax.value) return;
-  picked.value = [...picked.value, tabId];
-}
-
-function toggleFavorite(choice: ModelChoice): void {
-  void toggleFavoriteModel(choice);
-}
-
 async function start(): Promise<void> {
-  if (running.value) return;
+  if (!canStart.value) return;
   const stories = canvasMode.value
-    ? canvasPicks.value.map((pick) => ({ ...pick }))
+    ? picks.value.map((p) => ({ ...p }))
     : picked.value.flatMap((id) => {
         const option = digestStoryOptions.value.find((item) => item.tabId === id);
         return option
@@ -210,7 +181,7 @@ async function start(): Promise<void> {
             ]
           : [];
       });
-  if (stories.length === 0) return;
+  if (!stories.length) return;
   running.value = true;
   try {
     await startDigest({
@@ -218,6 +189,8 @@ async function start(): Promise<void> {
       scope: scope.value,
       model: model.value,
       length: length.value,
+      method: mode.value,
+      instructions: instructions.value,
     });
     picked.value = [];
   } finally {
@@ -227,245 +200,55 @@ async function start(): Promise<void> {
 </script>
 
 <style scoped>
-.ddg-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--backdrop, rgba(20, 16, 30, 0.44));
-  /* Above the settings panel (95) and the file menus (96); the model
-     picker's teleported popover rides at 110 so it still floats on top. */
-  z-index: 97;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
+.cs-backdrop { position: fixed; inset: 0; z-index: 97; display: grid; place-items: center; padding: 24px; background: var(--backdrop, rgba(20,16,30,.44)); }
+.cs {
+  display: flex; flex-direction: column; gap: 12px; width: min(590px, 100%); max-height: 100%; overflow-y: auto;
+  padding: 18px; border: 1px solid var(--line); border-radius: 18px; background: var(--card); box-shadow: var(--shadow-lift);
 }
-
-.ddg {
-  position: relative;
-  z-index: 98;
-  display: flex;
-  flex-direction: column;
-  width: min(460px, 100%);
-  max-height: min(640px, 100%);
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  box-shadow: var(--shadow-lift);
-  padding: 14px;
-  gap: 8px;
-}
-
-.ddg-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-}
-
-.ddg-count {
-  flex: 1;
-  font-size: 11px;
-  color: var(--ink-faint);
-}
-
-.ddg-close {
-  border: none;
-  background: none;
-  color: var(--ink-faint);
-  cursor: pointer;
-  padding: 2px 6px;
-}
-
-.ddg-hint {
-  margin: 0;
-  font-size: 10.5px;
-  color: var(--ink-faint);
-}
-
-.ddg-list {
-  flex: 1;
-  min-height: 120px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.ddg-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  text-align: left;
-  padding: 6px 10px;
-  border-radius: 9px;
-  border: 1px solid transparent;
-  background: none;
-  color: inherit;
-  cursor: pointer;
-}
-
-.ddg-item:hover:not(:disabled) {
-  background: var(--primary-soft);
-}
-
-.ddg-item.on {
-  border-color: var(--primary-border);
-}
-
-.ddg-item:disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
-}
-
-.ddg-main {
-  min-width: 0;
-  flex: 1;
-}
-
-.ddg-name {
-  display: block;
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ddg-sub {
-  display: block;
-  font-size: 10.5px;
-  color: var(--ink-faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ddg-check {
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--primary-soft);
-  text-align: center;
-  font-size: 10.5px;
-  font-weight: 800;
-  color: var(--primary-deep);
-}
-
-.ddg-empty {
-  padding: 14px 10px;
-  font-size: 12px;
-  color: var(--ink-faint);
-  text-align: center;
-}
-
-.ddg-scope {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  margin: 0;
-  padding: 8px 10px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ddg-scope-label {
-  padding: 0 4px;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--ink-faint);
-}
-
-.ddg-scope-option {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  text-align: left;
-  border: 1px solid transparent;
-  border-radius: 9px;
-  background: none;
-  color: inherit;
-  cursor: pointer;
-  padding: 6px 8px;
-}
-
-.ddg-scope-option:hover {
-  background: var(--primary-soft);
-}
-
-.ddg-scope-option.on {
-  border-color: var(--primary-border);
-}
-
-.ddg-scope-option strong {
-  font-size: 12px;
-}
-
-.ddg-scope-option span {
-  font-size: 10.5px;
-  color: var(--ink-faint);
-}
-
-.ddg-summary {
-  border-top: 1px solid var(--line);
-  padding-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ddg-summary-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.ddg-summary-label {
-  font-size: 11.5px;
-  color: var(--ink-faint);
-}
-
-.ddg-length {
-  display: flex;
-  gap: 4px;
-}
-
-.ddg-length button {
-  border: 1px solid var(--line);
-  background: var(--card);
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-size: 11px;
-  color: var(--ink-faint);
-  cursor: pointer;
-}
-
-.ddg-length button.on {
-  border-color: var(--primary);
-  background: var(--primary-soft);
-  color: var(--primary-deep);
-  font-weight: 700;
-}
-
-.ddg-start {
-  margin-top: 2px;
-  border: 1px solid var(--primary);
-  background: var(--primary);
-  border-radius: 10px;
-  padding: 7px 10px;
-  font-size: 12.5px;
-  font-weight: 700;
-  color: #fff;
-  cursor: pointer;
-}
-
-.ddg-start:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+.cs-head { display: flex; align-items: center; gap: 10px; }
+.cs-head > div { flex: 1; min-width: 0; }
+.cs-head strong { font-size: 15px; }
+.cs-head p { margin: 3px 0 0; font-size: 11px; color: var(--ink-faint); }
+.cs-spark { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 11px; background: var(--lavender-soft); color: var(--lavender-deep); font-size: 20px; }
+.cs-count { color: var(--ink-faint); font-size: 11px; white-space: nowrap; }
+.cs-close { border: 0; background: transparent; color: var(--ink-faint); font-size: 15px; cursor: pointer; padding: 4px; }
+.cs-sources { display: flex; flex-wrap: wrap; gap: 5px; max-height: 100px; overflow-y: auto; }
+.cs-sources > span { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-soft); font-size: 10.5px; }
+.cs-sources b { color: var(--lavender-deep); }
+.cs-empty { color: var(--ink-faint) !important; }
+.cs-story-list { display: flex; flex-direction: column; gap: 4px; max-height: 130px; overflow-y: auto; }
+.cs-story-list > button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--ink-soft); text-align: left; cursor: pointer; }
+.cs-story-list > button.on { border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary-deep); }
+.cs-story-list > button:disabled { opacity: .5; cursor: not-allowed; }
+.cs-story-list > button > span:last-child { min-width: 0; }
+.cs-story-list strong, .cs-story-list small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-story-list strong { font-size: 11.5px; }
+.cs-story-list small { color: var(--ink-faint); font-size: 10px; font-weight: 400; }
+.cs-story-num { display: grid; place-items: center; flex: 0 0 20px; width: 20px; height: 20px; border-radius: 50%; background: var(--card); font-size: 10px; font-weight: 800; }
+.cs-scope, .cs-model, .cs-length { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11.5px; }
+.cs-scope > span, .cs-model > span, .cs-length > span { min-width: 58px; color: var(--ink-faint); font-weight: 700; }
+.cs-scope small { flex-basis: 100%; color: var(--ink-faint); font-size: 10.5px; padding-left: 66px; }
+.cs-segment { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); }
+.cs-segment button, .cs-methods button { border: 1px solid transparent; border-radius: 999px; background: transparent; color: var(--ink-soft); font-size: 11px; font-weight: 700; cursor: pointer; padding: 4px 10px; }
+.cs-segment button.on { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary-deep); }
+.cs-methods { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.cs-methods button { display: flex; align-items: center; justify-content: center; gap: 5px; padding: 8px 5px; border: 1px solid var(--line); border-radius: 10px; }
+.cs-methods button span { font-size: 14px; }
+.cs-methods button.on { border-color: var(--lavender); background: var(--lavender-soft); color: var(--lavender-deep); }
+.cs-instructions { display: flex; flex-direction: column; gap: 5px; font-size: 11px; font-weight: 700; color: var(--ink-soft); }
+.cs-instructions small { color: var(--ink-faint); font-size: 10.5px; font-weight: 400; }
+.cs-instructions textarea { width: 100%; resize: vertical; padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px; outline: none; background: var(--panel); color: var(--ink); font: inherit; font-weight: 400; line-height: 1.6; }
+.cs-instructions textarea:focus { border-color: var(--primary-border); box-shadow: 0 0 0 3px var(--primary-soft); }
+.cs-model { justify-content: space-between; }
+.cs-foot { display: flex; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.cs-foot > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-faint); font-size: 10.5px; }
+.cs-foot button { border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--ink-soft); font-size: 11.5px; font-weight: 700; padding: 5px 12px; cursor: pointer; }
+.cs-foot .cs-start { background: var(--primary); border-color: var(--primary); color: white; }
+.cs-foot button:disabled { opacity: .5; cursor: not-allowed; }
+@media (max-width: 520px) {
+  .cs-backdrop { padding: 0; }
+  .cs { width: 100%; height: 100%; max-height: 100%; border-radius: 0; }
+  .cs-methods { grid-template-columns: repeat(2, 1fr); }
+  .cs-scope small { padding-left: 0; }
 }
 </style>

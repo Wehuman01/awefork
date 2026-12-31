@@ -75,12 +75,12 @@ export const dict: Record<string, Entry> = {
     en: "Digest · {titles} · {time}",
   },
   "state.digestPicksMaxed": {
-    zh: "一次最多总结 {max} 条故事，先取消一条再选。",
-    en: "One digest takes at most {max} stories — remove one before picking another.",
+    zh: "一次最多选择 {max} 项，请先移除一项。",
+    en: "Select up to {max} sources. Remove one to add another.",
   },
   "state.digestNoTurns": {
-    zh: "选中的故事没有可总结的轮次：{titles}",
-    en: "The picked stories have no turns to summarize: {titles}",
+    zh: "找不到可总结的回合，请检查「{titles}」。",
+    en: "No available turns found for “{titles}”. Check the selection.",
   },
   "state.digestForkFailed": {
     zh: "创建总结分支失败：{error}",
@@ -95,8 +95,8 @@ export const dict: Record<string, Entry> = {
     en: "The digest finished without readable text.",
   },
   "state.digestSourcesGone": {
-    zh: "来源故事已不存在，无法重新总结；历史版本仍可查看。",
-    en: "The source stories are gone; earlier versions remain readable.",
+    zh: "找不到原始回合，历史版本仍可查看。",
+    en: "A source is unavailable. Earlier summaries remain readable.",
   },
   "state.compressForkTitle": {
     zh: "🧹 压缩 · {title}",

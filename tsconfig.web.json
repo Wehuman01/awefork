@@ -19,6 +19,7 @@
     "src/renderer/src/**/*.ts",
     "src/renderer/src/**/*.vue",
     "src/shared/types.ts",
+    "src/shared/awefork-api.ts",
     "src/shared/backend.ts",
     "src/shared/overview-ledger-types.ts",
     "src/shared/overview-listing.ts",

@@ -294,7 +294,18 @@ function onKeydown(event: KeyboardEvent): void {
   // Esc drops an armed digest selection — the floating bar's ✕ does the
   // same. While the digest dialog is up its own Esc handler owns the key:
   // closing the dialog must not also throw the canvas selection away.
-  if (event.key === "Escape" && store.digestPicks.length > 0 && !store.digestDialogOpen) {
+  if (
+    event.key === "Escape" &&
+    store.digestPicking &&
+    !store.digestDialogOpen &&
+    !event.defaultPrevented &&
+    !document.querySelector('[aria-modal="true"]') &&
+    !event.isComposing &&
+    event.keyCode !== 229 &&
+    !(event.target as HTMLElement | null)?.closest?.(
+      'input, textarea, [contenteditable="true"], [role="dialog"], dialog',
+    )
+  ) {
     event.preventDefault();
     cancelDigestPicks();
     return;

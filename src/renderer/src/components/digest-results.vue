@@ -19,16 +19,17 @@
 
     <p v-if="metaLine" class="dg-meta">{{ metaLine }}</p>
 
-    <div v-if="group.sources.length > 0" class="dg-sources">
+    <div v-if="shownSources.length > 0" class="dg-sources">
       <span class="dg-sources-label">{{ dt("sources") }}</span>
       <button
-        v-for="source in group.sources"
-        :key="source.sessionId"
+        v-for="(source, index) in shownSources"
+        :key="`${source.turnMessageId ?? source.sessionId}:${index}`"
         type="button"
         class="dg-source"
         :title="dt('openStory')"
-        @click="emit('open', source.storyRootId)"
+        @click="emit('open', {sessionId: source.sessionId, turnMessageId: source.turnMessageId})"
       >
+        <span class="dg-source-num">{{ index + 1 }}</span>
         <span class="dg-source-name">{{ source.title }}</span>
         <span class="dg-source-meta">{{ sourceMeta(source) }}</span>
       </button>
@@ -57,7 +58,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  open: [sessionId: string];
+  open: [source: Pick<DigestStorySource, "sessionId" | "turnMessageId">];
   resummarize: [];
 }>();
 
@@ -228,6 +229,19 @@ function sourceMeta(source: DigestStorySource): string {
 
 .dg-source:hover {
   background: var(--primary-soft);
+}
+
+.dg-source-num {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--lavender-soft);
+  color: var(--lavender-deep);
+  font-size: 10px;
+  font-weight: 800;
 }
 
 .dg-source-name {

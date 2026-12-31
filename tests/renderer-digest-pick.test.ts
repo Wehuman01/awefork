@@ -71,7 +71,14 @@ async function bootState() {
   vi.resetModules();
   let handler: ((event: BackendEventEnvelope) => void) | undefined;
   const histories = new Map<string, ChatMessage[]>();
-  const sessions: SessionSummary[] = [...ROOTS];
+  const sessions: SessionSummary[] = [
+    ...ROOTS,
+    ...["left", "right"].map((id) => ({
+      ...root(id, id),
+      parentSessionId: ROOT_A.id,
+      origin: "fork" as const,
+    })),
+  ];
   const key = (backend: BackendId, id: string) => `${backend}:${id}`;
   // Stories A and B carry two turns each; C–E one; F none.
   histories.set(key("codex", ROOT_A.id), [
@@ -131,7 +138,9 @@ async function bootState() {
     sessions: async () => ({ sessions: [...sessions], lineage: {} }),
     messages: async (backend: BackendId, id: string) =>
       structuredClone(histories.get(key(backend, id)) ?? []),
-    models: async () => [],
+    models: async () => [
+      { providerId: "demo", modelId: "m-one", modelName: "M One", variants: [] },
+    ],
     messageAttachments: async () => [],
     createSession: async () => ROOT_A,
     fork,
@@ -239,7 +248,7 @@ describe("canvas digest picks", () => {
         storyRootId: ROOT_A.id,
         sessionId: ROOT_A.id,
         selectedTurnId: `${ROOT_A.id}:a-u1`,
-        title: "故事甲",
+        title: "甲的第一个问题",
       },
     ]);
     // A tip card (no turn) still picks its story; the scope decides what
@@ -249,28 +258,50 @@ describe("canvas digest picks", () => {
     expect(h.store.digestPicks[1]?.selectedTurnId).toBeNull();
   });
 
-  it("keeps the pick order and refuses a story already picked", async () => {
+  it("deduplicates by exact turn and renumbers the remaining picks", async () => {
     const h = await bootState();
-    h.state.armDigestPick(ROOT_A.id, null);
-    h.state.armDigestPick(ROOT_B.id, null);
-    h.state.armDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u2`);
-    expect(h.store.digestPicks.map((pick) => pick.storyRootId)).toEqual([ROOT_A.id, ROOT_B.id]);
-    // The first pick stands: re-arming neither duplicates nor reorders.
-    expect(h.store.digestPicks[0]?.selectedTurnId).toBeNull();
+    h.state.armDigestPick("sesA", "sesA:a-u2");
+    h.state.armDigestPick("sesB", "sesB:b-u1");
+    h.state.armDigestPick("sesA", "sesA:a-u1");
+    h.state.armDigestPick("sesA", "sesA:a-u2");
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([
+      "sesA:a-u2",
+      "sesB:b-u1",
+      "sesA:a-u1",
+    ]);
+    h.state.toggleDigestPick("sesB", "sesB:b-u1");
+    expect(h.state.digestPickOrderOf("sesA", "sesA:a-u2")).toBe(1);
+    expect(h.state.digestPickOrderOf("sesA", "sesA:a-u1")).toBe(2);
+    expect(h.state.digestPickOrderOf("sesB", "sesB:b-u1")).toBe(0);
   });
 
-  it("caps the selection at four stories and says so", async () => {
+  it("selects sibling replies independently and separates the existing branch comparison", async () => {
     const h = await bootState();
-    for (const session of [ROOT_A, ROOT_B, ROOT_C, ROOT_D]) {
-      h.state.armDigestPick(session.id, null);
+    h.state.toggleDigestPick("left", "left:answer");
+    h.state.toggleDigestPick("right", "right:answer");
+    expect(h.store.digestPicks.map((p) => p.storyRootId)).toEqual(["sesA", "sesA"]);
+    h.state.toggleDigestPick("left", "left:answer");
+    expect(h.store.digestPicks.map((p) => p.sessionId)).toEqual(["right"]);
+    h.state.beginComparePick("left");
+    expect(h.store.digestPicking).toBe(false);
+    h.state.beginDigestPicks();
+    expect(h.store.comparePickFrom).toBeNull();
+  });
+
+  it("accepts more than four answers and reports the shared persistence limit", async () => {
+    const h = await bootState();
+    const limit = h.state.MAX_DIGEST_STORIES;
+    expect(limit).toBeGreaterThan(4);
+    for (let i = 0; i < limit; i++) {
+      h.state.armDigestPick(ROOT_A.id, `sesA:turn-${i}`);
     }
     h.state.armDigestPick(ROOT_E.id, null);
-    expect(h.store.digestPicks).toHaveLength(4);
+    expect(h.store.digestPicks).toHaveLength(limit);
     expect(h.store.digestPicks.map((pick) => pick.sessionId)).not.toContain(ROOT_E.id);
-    expect(h.store.actionError).toContain("4");
+    expect(h.store.actionError).toContain(String(limit));
   });
 
-  it("toggles a story out; removing the last one disarms", async () => {
+  it("keeps multi-select active until explicitly dismissed, even with zero picks", async () => {
     const h = await bootState();
     h.state.armDigestPick(ROOT_A.id, null);
     h.state.armDigestPick(ROOT_B.id, null);
@@ -282,6 +313,9 @@ describe("canvas digest picks", () => {
     h.state.toggleDigestPick(ROOT_B.id, null);
     h.state.toggleDigestPick(ROOT_C.id, null);
     expect(h.store.digestPicks).toEqual([]);
+    expect(h.store.digestPicking).toBe(true);
+    h.state.cancelDigestPicks();
+    expect(h.store.digestPicking).toBe(false);
   });
 
   it("reports each card's story position, 0 when unpicked", async () => {
@@ -295,6 +329,32 @@ describe("canvas digest picks", () => {
     expect(h.state.digestPickOrderOf("ses-nope")).toBe(0);
   });
 
+  it("offers a default summary model from settings only when the catalog still has it", async () => {
+    const h = await bootState();
+    h.settings.labs.digestModel = { providerId: "demo", modelId: "m-one" };
+    expect(h.state.defaultDigestModel.value?.modelId).toBe("m-one");
+    h.settings.labs.digestModel = { providerId: "demo", modelId: "removed-model" };
+    expect(h.state.defaultDigestModel.value).toBeNull();
+    h.settings.labs.digestModel = null;
+    expect(h.state.defaultDigestModel.value).toBeNull();
+  });
+
+  it("replaces a marquee selection with exact turns and preserves tip picks", async () => {
+    const h = await bootState();
+    // Only graph nodes resolve to picks; the scripted IPC loads them on demand.
+    const graphIds = h.state.turnGraph.value.nodes
+      .filter((node) => node.kind === "turn")
+      .map((node) => node.id);
+    const first = graphIds[0];
+    const second = graphIds[1];
+    expect(first && second).toBeTruthy();
+    h.state.selectDigestTurns([first as string, second as string]);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([first, second]);
+    h.state.selectDigestTurns([]);
+    expect(h.store.digestPicks).toEqual([]);
+    expect(h.store.digestPicking).toBe(true);
+  });
+
   it("clears the whole selection on cancel", async () => {
     const h = await bootState();
     h.state.armDigestPick(ROOT_A.id, null);
@@ -303,27 +363,62 @@ describe("canvas digest picks", () => {
     expect(h.store.digestPicks).toEqual([]);
   });
 
-  it("drops the armed selection when the digest switch is turned off", async () => {
+  it("only the canvas switch controls picking and the dialog", async () => {
     const h = await bootState();
-    // The labs master switch first: the digest's gate is the two of them.
-    h.settings.labs.parallelModels = true;
-    await vi.advanceTimersByTimeAsync(0);
+    expect(h.settings.labs.parallelModels).toBe(false);
     expect(h.state.digestEnabled.value).toBe(true);
     h.state.armDigestPick(ROOT_A.id, null);
     h.state.armDigestPick(ROOT_B.id, null);
-    expect(h.store.digestPicks).toHaveLength(2);
-    // The switch is the opt-out row under the multi-model settings; a
-    // selection the entries can no longer act on must not linger.
-    h.settings.labs.parallel.digest = false;
+    h.settings.labs.parallelModels = true;
     await vi.advanceTimersByTimeAsync(0);
-    expect(h.store.digestPicks).toEqual([]);
-    // The labs master switch covers it too.
-    h.settings.labs.parallel.digest = true;
-    await vi.advanceTimersByTimeAsync(0);
-    h.state.armDigestPick(ROOT_A.id, null);
     h.settings.labs.parallelModels = false;
     await vi.advanceTimersByTimeAsync(0);
+    expect(h.store.digestPicks).toHaveLength(2);
+    h.state.setDigestDialogOpen(true);
+    h.settings.labs.canvasSelection = false;
+    await vi.advanceTimersByTimeAsync(0);
     expect(h.store.digestPicks).toEqual([]);
+    expect(h.store.digestDialogOpen).toBe(false);
+    expect(h.store.digestPicking).toBe(false);
+    h.state.armDigestPick(ROOT_A.id, null);
+    expect(h.store.digestPicks).toEqual([]);
+  });
+
+  it("keeps picks when opening the single-session menu and jumping across story tabs", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab("sesA");
+    h.state.toggleDigestPick("sesA", "sesA:a-u1");
+    h.state.requestSessionMenu("sesB", 15, 22, "sesB:b-u2");
+    expect(h.state.takeSessionMenuRequest()?.sessionId).toBe("sesB");
+    await h.state.openCanvasTab("sesB");
+    h.state.toggleDigestPick("sesB", "sesB:b-u2");
+    expect(h.state.pickedTurns.value.map((turn) => turn.reply)).toEqual([
+      "甲的第一个回答",
+      "乙的第二个回答",
+    ]);
+    await h.state.openDigestSource({ sessionId: "sesA", turnMessageId: "sesA:a-u1" });
+    expect(h.store.selectedTurnId).toBe("sesA:a-u1");
+    expect(h.store.digestPicks).toHaveLength(2);
+    await h.state.switchBackend("opencode");
+    expect(h.store.digestPicks).toHaveLength(0);
+  });
+
+  it("refuses a disappeared turn instead of sending a different answer", async () => {
+    const h = await bootState();
+    const ok = await h.state.startDigest({
+      stories: ["a-u1", "gone"].map((id) => ({
+        sessionId: "sesA",
+        storyRootId: "sesA",
+        title: "甲",
+        selectedTurnId: `sesA:${id}`,
+      })),
+      scope: "turn",
+      length: "brief",
+      model: null,
+    });
+    expect(ok).toBe(false);
+    expect(h.fork).not.toHaveBeenCalled();
+    expect(h.prompt).not.toHaveBeenCalled();
   });
 
   it("starts the digest from the picks: fork at the first story's clicked turn", async () => {
@@ -347,7 +442,7 @@ describe("canvas digest picks", () => {
     const group = h.state.digestGroups.at(-1);
     const summaryId = group?.summarySessionId ?? "";
     expect(summaryId).not.toBe("");
-    expect(group?.sources.map((source) => source.title)).toEqual(["故事甲", "故事乙"]);
+    expect(group?.sources.map((source) => source.title)).toEqual(["甲的第一个问题", "故事乙"]);
     h.emit({ type: "message.started", sessionId: summaryId, messageId: `ans-${summaryId}` });
     h.append(summaryId, row(`ans-${summaryId}`, "assistant", "画布点选总结完成"));
     h.emit({ type: "session.idle", sessionId: summaryId });
@@ -356,7 +451,7 @@ describe("canvas digest picks", () => {
     expect(group?.status).toBe("done");
     expect(group?.text).toBe("画布点选总结完成");
     const sent = String(h.prompt.mock.calls.at(-1)?.[2]);
-    expect(sent).toContain("【1 · 故事甲】");
+    expect(sent).toContain("【1 · 甲的第一个问题】");
     expect(sent).toContain("【2 · 故事乙】");
   });
 

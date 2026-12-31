@@ -164,6 +164,14 @@
                         @change="row.apply(($event.target as HTMLInputElement).value)"
                       />
                     </template>
+                    <ModelPicker
+                      v-else-if="row.kind === 'digest-model'"
+                      :model-value="defaultDigestModel"
+                      :models="store.models" :favorite-models="store.favoriteModels"
+                      :recent-models="store.recentModels" :title="row.title"
+                      @update:model-value="settings.labs.digestModel = $event"
+                      @toggle-favorite="toggleFavoriteModel"
+                    />
                     <template v-else-if="row.kind === 'button'">
                       <button type="button" class="settings-btn" @click="row.apply()">
                         {{ row.buttonLabel }}
@@ -274,6 +282,7 @@ import {
   checkForUpdates,
   clearResidentFolder,
   closeOverviewPanel,
+  defaultDigestModel,
   installBackend,
   installingLabel,
   openAgentWindow,
@@ -285,6 +294,7 @@ import {
   toggleFavoriteModel,
 } from "../state";
 import { theme, themePreference } from "../theme";
+import ModelPicker from "./model-picker.vue";
 import ParallelModelDialog from "./parallel-model-dialog.vue";
 
 // ── row model ───────────────────────────────────────────────────────
@@ -351,6 +361,7 @@ interface InfoRow extends RowBase {
 }
 
 type Row =
+  | (RowBase & { kind: "digest-model" })
   | ToggleRow
   | SegmentRow
   | ThemeRow
@@ -914,17 +925,27 @@ function labsSection(): SectionDef {
           },
         ),
       ),
-      nested(
-        toggle(
-          "labs.parallelDigest",
-          t("settings.parallelDigest"),
-          t("settings.parallelDigestDesc"),
-          settings.labs.parallel.digest,
-          (next) => {
-            settings.labs.parallel.digest = next;
-          },
-        ),
-      ),
+    );
+  }
+  rows.push(
+    toggle(
+      "labs.canvasSelection",
+      t("settings.canvasSelection"),
+      t("settings.canvasSelectionDesc"),
+      settings.labs.canvasSelection,
+      (next) => {
+        settings.labs.canvasSelection = next;
+      },
+    ),
+  );
+  if (settings.labs.canvasSelection) {
+    rows.push(
+      nested({
+        kind: "digest-model",
+        key: "labs.digestModel",
+        title: t("settings.digestModel"),
+        desc: t("settings.digestModelDesc"),
+      }),
     );
   }
   rows.push(
