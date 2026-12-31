@@ -476,6 +476,67 @@ describe("canvas digest picks", () => {
     expect(h.store.actionError).toContain("完成后再选择");
   });
 
+  it("drops a pick that starts running before it can be copied", async () => {
+    const h = await bootState();
+    h.append(ROOT_A.id, row("a-live", "user", "正在生成的问题"));
+    h.append(
+      ROOT_A.id,
+      row("a-live-reply", "assistant", "只写了一半", { completedAt: null, finish: null }),
+    );
+    await h.state.selectSession(ROOT_A.id);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-live`);
+    expect(h.store.digestPicks).toHaveLength(1);
+
+    h.emit({ type: "message.started", sessionId: ROOT_A.id, messageId: "a-live-reply" });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(h.store.digestPicks).toEqual([]);
+    expect(h.state.pickedTurns.value).toEqual([]);
+    expect(h.store.actionError).toContain("完成后再选择");
+  });
+
+  it("refuses a whole-story digest while any session on that story is running", async () => {
+    const h = await bootState();
+    h.append(ROOT_A.id, row("a-live", "user", "正在生成的问题"));
+    h.append(
+      ROOT_A.id,
+      row("a-live-reply", "assistant", "只写了一半", { completedAt: null, finish: null }),
+    );
+    await h.state.selectSession(ROOT_A.id);
+    h.emit({ type: "message.started", sessionId: ROOT_A.id, messageId: "a-live-reply" });
+    h.holdPrompts();
+    const done = h.state.startDigest({
+      stories: [
+        {
+          sessionId: ROOT_A.id,
+          storyRootId: ROOT_A.id,
+          selectedTurnId: `${ROOT_A.id}:a-u1`,
+          title: "故事甲",
+        },
+      ],
+      scope: "story",
+      length: "brief",
+      model: null,
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(5);
+      expect(h.fork).not.toHaveBeenCalled();
+      expect(h.prompt).not.toHaveBeenCalled();
+      expect(h.store.actionError).toContain("完成后再选择");
+    } finally {
+      if (h.fork.mock.calls.length > 0) {
+        h.releasePrompts();
+        const id = h.state.digestGroups.at(-1)?.summarySessionId ?? "";
+        h.emit({ type: "message.started", sessionId: id, messageId: `ans-${id}` });
+        h.append(id, row(`ans-${id}`, "assistant", "done"));
+        h.emit({ type: "session.idle", sessionId: id });
+        await vi.advanceTimersByTimeAsync(2_000);
+        await done;
+      }
+    }
+  });
+
   it("keeps picks from other story tabs when a marquee replaces this canvas's", async () => {
     const h = await bootState();
     await h.state.openCanvasTab(ROOT_A.id);

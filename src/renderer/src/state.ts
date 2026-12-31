@@ -381,6 +381,7 @@ export function cancelDigestPicks(): void {
  */
 export const pickedTurns = computed<PickedTurn[]>(() =>
   state.digestPicks.flatMap((pick) => {
+    if (isDigestTurnPending(pick.sessionId, pick.selectedTurnId)) return [];
     const turns = digestTurnsOfSession(
       pick.sessionId,
       state.messagesBySession[pick.sessionId] ?? [],
@@ -996,6 +997,19 @@ watch(visibleSessions, (sessions) => {
   const shown = new Set(sessions.map((session) => session.id));
   dropDigestPicks((pick) => !shown.has(pick.sessionId));
 });
+
+// A pick can be made on a finished tip and start streaming before the user
+// copies or summarizes it. Drop only that now-unstable pick; completed history
+// and picks from other stories remain selectable.
+watch(
+  () => state.digestPicks.map((pick) => isDigestTurnPending(pick.sessionId, pick.selectedTurnId)),
+  (pending) => {
+    if (!pending.some(Boolean)) return;
+    state.digestPicks = state.digestPicks.filter((_, index) => !pending[index]);
+    state.actionError = t("state.digestPickPending");
+  },
+  { flush: "sync" },
+);
 
 /**
  * Whether a session is a fork that carries none of its parent's history.
@@ -7397,6 +7411,19 @@ function storySessionPath(sessionId: string): string[] {
   return path.reverse();
 }
 
+/** A whole-story digest must not read a streaming tip on any session in its path. */
+function digestSourcePending(
+  source: { sessionId: string; selectedTurnId: string | null },
+  scope: DigestScope,
+  backend: BackendId,
+): boolean {
+  if (isDigestTurnPending(source.sessionId, source.selectedTurnId)) return true;
+  return (
+    scope === "story" &&
+    storySessionPath(source.sessionId).some((sessionId) => isRunningObserved(backend, sessionId))
+  );
+}
+
 /** Load (or reuse) the rows of every session on a story's path. */
 async function loadStoryMessages(
   path: readonly string[],
@@ -7520,13 +7547,13 @@ async function prepareDigest(
   const materials: DigestStoryMaterial[] = [];
   const empty: string[] = [];
   for (const story of stories) {
-    if (isDigestTurnPending(story.sessionId, story.selectedTurnId)) {
+    if (digestSourcePending(story, request.scope, backend)) {
       state.actionError = t("state.digestPickPending");
       return null;
     }
     const material = await digestMaterialOf(story, request.scope, backend);
     if (backend !== state.activeBackend || generation !== workspaceGeneration) return null;
-    if (isDigestTurnPending(story.sessionId, story.selectedTurnId)) {
+    if (digestSourcePending(story, request.scope, backend)) {
       state.actionError = t("state.digestPickPending");
       return null;
     }
@@ -7595,7 +7622,7 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
   state.actionError = null;
   // Material extraction awaits IPC. Recheck the picked rows after every load:
   // a tip that was finished at click time may now be streaming.
-  if (stories.some((story) => isDigestTurnPending(story.sessionId, story.selectedTurnId))) {
+  if (stories.some((story) => digestSourcePending(story, request.scope, backend))) {
     state.actionError = t("state.digestPickPending");
     return false;
   }
@@ -7668,17 +7695,22 @@ async function resummarizeDigestNow(group: DigestGroup): Promise<void> {
   state.actionError = null;
   const materials: DigestStoryMaterial[] = [];
   for (const source of group.sources) {
-    const material = await digestMaterialOf(
-      {
-        sessionId: source.sessionId,
-        storyRootId: source.storyRootId,
-        title: source.title,
-        selectedTurnId: source.turnMessageId,
-      },
-      group.scope,
-      group.backend,
-    );
+    const story = {
+      sessionId: source.sessionId,
+      storyRootId: source.storyRootId,
+      title: source.title,
+      selectedTurnId: source.turnMessageId,
+    };
+    if (digestSourcePending(story, group.scope, group.backend)) {
+      state.actionError = t("state.digestPickPending");
+      return;
+    }
+    const material = await digestMaterialOf(story, group.scope, group.backend);
     if (generation !== workspaceGeneration || group.backend !== state.activeBackend) return;
+    if (digestSourcePending(story, group.scope, group.backend)) {
+      state.actionError = t("state.digestPickPending");
+      return;
+    }
     if (material) materials.push(material);
   }
   if (materials.length === 0 || materials.length !== group.sources.length) {

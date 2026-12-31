@@ -474,6 +474,39 @@ describe("story digests", () => {
     expect(group.text).toBe("第二次总结");
   });
 
+  it("refuses to re-summarize a whole story while its source is running", async () => {
+    const h = await bootState();
+    await runDigest(h, { stories: h.stories, scope: "story", model: null, length: "brief" });
+    const group = required(h.state.digestGroups[0]);
+    h.append("sesA", row("a-live", "user", "正在生成的问题"));
+    h.append(
+      "sesA",
+      row("a-live-reply", "assistant", "只写了一半", { completedAt: null, finish: null }),
+    );
+    h.emit({ type: "message.started", sessionId: "sesA", messageId: "a-live-reply" });
+    h.holdPrompts();
+    const again = h.state.resummarizeDigest(group.id);
+
+    try {
+      await vi.advanceTimersByTimeAsync(5);
+      expect(h.fork).toHaveBeenCalledTimes(1);
+      expect(h.prompt).toHaveBeenCalledTimes(1);
+      expect(group.status).toBe("done");
+      expect(group.text).toBe("跨故事总结完成");
+      expect(h.store.actionError).toContain("完成后再选择");
+    } finally {
+      if (h.fork.mock.calls.length > 1) {
+        h.releasePrompts();
+        const id = group.summarySessionId ?? "";
+        h.emit({ type: "message.started", sessionId: id, messageId: `ans-${id}` });
+        h.append(id, row(`ans-${id}`, "assistant", "done"));
+        h.emit({ type: "session.idle", sessionId: id });
+        await vi.advanceTimersByTimeAsync(2_000);
+        await again;
+      }
+    }
+  });
+
   it("restores a persisted digest as inert history", async () => {
     const restored = normalizeDigestGroup({
       id: "digest-old",
