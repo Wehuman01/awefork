@@ -541,19 +541,21 @@
       @mousedown.stop.prevent="onMinimapDown"
       @wheel="onMinimapWheel"
     >
-      <!-- The layer carries the map's zoom as one transform; the dots keep
-           their static fit positions, so panning/zooming never rewrites
-           per-node styles (that churn was the jank on large graphs). -->
-      <div class="mm-layer" :style="mmLayerStyle">
-        <div
-          v-for="dot in mmDots"
-          :key="`mm-${dot.id}`"
-          class="mm-node"
-          :class="dot.className"
-          :style="dot.style"
-        ></div>
+      <div class="mm-surface">
+        <!-- The layer carries the map's zoom as one transform; the dots keep
+             their static fit positions, so panning/zooming never rewrites
+             per-node styles (that churn was the jank on large graphs). -->
+        <div class="mm-layer" :style="mmLayerStyle">
+          <div
+            v-for="dot in mmDots"
+            :key="`mm-${dot.id}`"
+            class="mm-node"
+            :class="dot.className"
+            :style="dot.style"
+          ></div>
+        </div>
+        <div class="mm-view" :style="mmViewStyle"></div>
       </div>
-      <div class="mm-view" :style="mmViewStyle"></div>
       <div class="mm-hint">{{ t("canvas.mmHint") }}</div>
     </div>
   </main>
@@ -573,10 +575,12 @@ import { digestLinkPath, type SelectionPoint, turnsInBox } from "../canvas-selec
 import { flashNotice, isPathDrag, readPathDrop } from "../files";
 import { formatDuration, formatTokens } from "../format";
 import { t } from "../i18n";
+import { freeMinimapViewportRect, minimapFollowDelta, viewportWorldCenter } from "../minimap";
 import { joinPaths } from "../path-insert";
 import { modKey } from "../platform-key";
 import { MAX_PARALLEL_TARGETS, settings } from "../settings";
 import {
+  activeCanvasTab,
   activeChain,
   beginDigestPicks,
   cancelComparePick,
@@ -1719,7 +1723,8 @@ watch(
 // ── minimap ─────────────────────────────────────────────────────────
 
 const MM_WIDTH = 176;
-const MM_HEIGHT = 110;
+const MM_CAPTION_HEIGHT = 22;
+const MM_HEIGHT = 110 - MM_CAPTION_HEIGHT;
 const minimapEl = ref<HTMLElement | null>(null);
 const viewportSize = ref({ w: 0, h: 0 });
 let resizeObserver: ResizeObserver | null = null;
@@ -1982,11 +1987,16 @@ const mmViewStyle = computed(() => {
       height: `${vh}px`,
     };
   }
+  const rect = freeMinimapViewportRect(
+    { tx: tx.value, ty: ty.value, scale: scale.value, width: w, height: h },
+    { width: MM_WIDTH, height: MM_HEIGHT },
+    { s: g.s, camX: g.camX, camY: g.camY },
+  );
   return {
-    left: `${MM_WIDTH / 2 + (-tx.value / scale.value - g.camX) * g.s - vw / 2}px`,
-    top: `${MM_HEIGHT / 2 + (-ty.value / scale.value - g.camY) * g.s - vh / 2}px`,
-    width: `${vw}px`,
-    height: `${vh}px`,
+    left: `${rect.left}px`,
+    top: `${rect.top}px`,
+    width: `${rect.width}px`,
+    height: `${rect.height}px`,
   };
 });
 
@@ -1997,6 +2007,8 @@ function minimapWorldPoint(clientX: number, clientY: number): { x: number; y: nu
   if (!g || !rect) return null;
   const mx = clientX - rect.left;
   const my = clientY - rect.top;
+  // The caption is a separate strip below the drawable map.
+  if (my > MM_HEIGHT) return null;
   if (g.kind === "fit") {
     return { x: (mx - g.offX) / g.s + g.minX, y: (my - g.offY) / g.s + g.minY };
   }
@@ -2016,6 +2028,17 @@ const MM_EASE = 0.14;
 const MM_FOLLOW_EASE = 0.06;
 let camTarget: { x: number; y: number } | null = null;
 let mmAnimating = false;
+
+// A map camera belongs to one story. Carrying it into another tab or backend
+// leaves the dots parked off-screen even though the map itself is still there.
+watch(
+  () => [store.activeBackend, store.activeCanvasTabId, activeCanvasTab.value?.rootId] as const,
+  () => {
+    mmZoom.value = null;
+    mmCam.value = { x: 0, y: 0 };
+    camTarget = null;
+  },
+);
 
 function ensureMmFlight(): void {
   if (mmAnimating) return;
@@ -2049,20 +2072,23 @@ function ensureMmFlight(): void {
 function followViewportInMinimap(): boolean {
   const g = mmGeom.value;
   if (g?.kind !== "free") return false;
-  const viewX = -tx.value / scale.value;
-  const viewY = -ty.value / scale.value;
-  const mx = MM_WIDTH / 2 + (viewX - g.camX) * g.s;
-  const my = MM_HEIGHT / 2 + (viewY - g.camY) * g.s;
-  const outside =
-    mx < MM_WIDTH * 0.28 || mx > MM_WIDTH * 0.72 || my < MM_HEIGHT * 0.28 || my > MM_HEIGHT * 0.72;
-  if (!outside) return false;
-  const dx = viewX - g.camX;
-  const dy = viewY - g.camY;
-  if (Math.abs(dx) * g.s < 0.5 && Math.abs(dy) * g.s < 0.5) {
-    mmCam.value = { x: viewX, y: viewY };
+  const delta = minimapFollowDelta(
+    {
+      tx: tx.value,
+      ty: ty.value,
+      scale: scale.value,
+      width: viewportSize.value.w,
+      height: viewportSize.value.h,
+    },
+    { width: MM_WIDTH, height: MM_HEIGHT },
+    { s: g.s, camX: g.camX, camY: g.camY },
+  );
+  if (!delta) return false;
+  if (Math.abs(delta.x) * g.s < 0.5 && Math.abs(delta.y) * g.s < 0.5) {
+    mmCam.value = { x: g.camX + delta.x, y: g.camY + delta.y };
     return false;
   }
-  mmCam.value = { x: g.camX + dx * MM_FOLLOW_EASE, y: g.camY + dy * MM_FOLLOW_EASE };
+  mmCam.value = { x: g.camX + delta.x * MM_FOLLOW_EASE, y: g.camY + delta.y * MM_FOLLOW_EASE };
   return true;
 }
 
@@ -2131,7 +2157,13 @@ function applyMmZoom(): void {
   const next = Math.min(fitS * MM_MAX_ZOOM, Math.max(fitS, g.s * Math.exp(-deltaY * 0.0016)));
   if (next <= fitS * 1.0001) {
     mmZoom.value = null;
-    mmCam.value = { x: -tx.value / scale.value, y: -ty.value / scale.value };
+    mmCam.value = viewportWorldCenter({
+      tx: tx.value,
+      ty: ty.value,
+      scale: scale.value,
+      width: viewportSize.value.w,
+      height: viewportSize.value.h,
+    });
   } else {
     mmZoom.value = next;
     mmCam.value = {

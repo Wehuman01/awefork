@@ -3491,6 +3491,7 @@ html[data-density="compact"] .sess-snips {
   border-radius: 12px;
   overflow: hidden;
   cursor: pointer;
+  z-index: 6;
 }
 
 .viewport.picking .minimap {
@@ -3502,8 +3503,25 @@ html[data-density="compact"] .sess-snips {
     bottom: 112px;
   }
   .viewport.picking .minimap {
-    display: none;
+    bottom: 150px;
   }
+}
+
+@container (max-width: 480px) {
+  .viewport.picking .canvas-tools {
+    bottom: 132px;
+  }
+  .viewport.picking .minimap {
+    bottom: 174px;
+  }
+}
+
+/* The caption owns the bottom strip; dots and the viewport rect stay in the
+   drawable surface above it. */
+.mm-surface {
+  position: absolute;
+  inset: 0 0 22px;
+  overflow: hidden;
 }
 
 /* one transform carries the map's zoom (see mmLayerStyle); origin 0 0 keeps
@@ -3585,7 +3603,7 @@ html[data-density="compact"] .sess-snips {
   left: 0;
   right: 0;
   bottom: 0;
-  padding: 10px 0 5px;
+  padding: 6px 0 5px;
   text-align: center;
   font-size: 10px;
   line-height: 1;
