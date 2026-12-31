@@ -523,6 +523,52 @@ describe("sending", () => {
     expect(h.api.fork).toHaveBeenCalledWith("opencode", "s1", "u3", { context: "none" });
   });
 
+  it("resolves an optimistic tip to its real message before cutting an empty fork", async () => {
+    const h = await bootState();
+    await h.state.selectSession("s1");
+    expect(await h.state.sendPanePrompt("主线上的新问题", [])).toBe(true);
+    const local = h.state.turnGraph.value.nodes.find((node) =>
+      node.messageId?.startsWith("local_"),
+    );
+    expect(local).toBeTruthy();
+    h.api.messages = async () => [
+      message("u1", "user"),
+      message("a1", "assistant"),
+      message("u2", "user"),
+      message("a2", "assistant"),
+      message("u3", "user"),
+      message("a3", "assistant"),
+      message("u4", "user", { text: "主线上的新问题" }),
+      message("a4", "assistant"),
+    ];
+    h.state.openDraft(local as TurnNode);
+    h.state.setDraftText("从新回合切开");
+    h.state.setDraftContextMode("none");
+
+    await h.state.sendDraft();
+
+    expect(h.api.fork).toHaveBeenCalledWith("opencode", "s1", "u4", { context: "none" });
+  });
+
+  it("keeps the draft when an optimistic tip has not reached the backend yet", async () => {
+    const h = await bootState();
+    await h.state.selectSession("s1");
+    expect(await h.state.sendPanePrompt("主线上的新问题", [])).toBe(true);
+    const local = h.state.turnGraph.value.nodes.find((node) =>
+      node.messageId?.startsWith("local_"),
+    );
+    expect(local).toBeTruthy();
+    h.state.openDraft(local as TurnNode);
+    h.state.setDraftText("从新回合切开");
+    h.state.setDraftContextMode("none");
+
+    await h.state.sendDraft();
+
+    expect(h.api.fork).not.toHaveBeenCalled();
+    expect(h.store.draft?.text).toBe("从新回合切开");
+    expect(h.store.actionError).toContain("同步");
+  });
+
   it("forks an empty-context stub at the tip without inventing a message anchor", async () => {
     const h = await bootState();
     h.state.openDraft({ ...TIP, id: "s1::stub", kind: "stub", messageId: null } as TurnNode);

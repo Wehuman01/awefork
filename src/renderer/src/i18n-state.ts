@@ -94,6 +94,10 @@ export const dict: Record<string, Entry> = {
     zh: "这个回合的回答还在生成，完成后再选择。",
     en: "This turn's answer is still being written. Select it once it finishes.",
   },
+  "state.draftAnchorPending": {
+    zh: "当前回合还在同步，请稍后再试。",
+    en: "This turn is still syncing. Try again in a moment.",
+  },
   "state.digestTimeout": {
     zh: "总结长时间没有完成，可能后端已断开。可重新总结。",
     en: "The digest never finished — the backend may have dropped. Summarize again.",

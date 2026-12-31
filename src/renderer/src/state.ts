@@ -496,13 +496,32 @@ interface DraftState {
 }
 
 /** The real turn a ✂ draft forks after, even when its persisted cut is the tip's null. */
-function draftForkAnchor(draft: DraftState): string | null {
+function draftForkAnchor(
+  draft: Pick<DraftState, "sessionId" | "atMessageId" | "nodeId">,
+): string | null {
   if (draft.atMessageId) return draft.atMessageId;
   const prefix = `${draft.sessionId}:`;
   if (!draft.nodeId.startsWith(prefix) || draft.nodeId === `${draft.sessionId}::stub`) {
     return null;
   }
   return draft.nodeId.slice(prefix.length);
+}
+
+/** Resolve a draft's optimistic tip to the backend's stable message id. */
+async function resolveDraftForkAnchor(
+  draft: Pick<DraftState, "sessionId" | "atMessageId" | "nodeId">,
+  backend: BackendId,
+): Promise<string | null> {
+  const anchor = draftForkAnchor(draft);
+  if (!anchor?.startsWith("local_")) return anchor;
+  const local = state.messagesBySession[draft.sessionId]?.find((message) => message.id === anchor);
+  if (!local) throw new Error(t("state.draftAnchorPending"));
+  const rows = await loadSessionMessages(draft.sessionId, true, backend, true);
+  const real = rows
+    ?.filter((message) => message.role === "user" && !message.id.startsWith("local_"))
+    .findLast((message) => message.text === local.text);
+  if (!real) throw new Error(t("state.draftAnchorPending"));
+  return real.id;
 }
 
 /**
@@ -6454,6 +6473,7 @@ export async function sendDraft(): Promise<void> {
   const text = sentDraft.text.trim();
   const model = sentDraft.model;
   const attachments = toPromptAttachments(sentDraft.attachments);
+  const sentNodeId = draft.nodeId;
   state.actionError = null;
   state.draftSending = true;
   let targetId: string | null = null;
@@ -6466,7 +6486,10 @@ export async function sendDraft(): Promise<void> {
       // A tip's persisted atMessageId is null even when ✂ is on. Capture the
       // real turn id from the frozen composer anchor before any await: otherwise
       // the branch moves to a later parent turn on every graph rebuild.
-      const forkAtMessageId = draftForkAnchor(draft);
+      const draftAnchor = draftForkAnchor({ ...sentDraft, nodeId: sentNodeId });
+      const forkAtMessageId = draftAnchor?.startsWith("local_")
+        ? await resolveDraftForkAnchor({ ...sentDraft, nodeId: sentNodeId }, backend)
+        : draftAnchor;
       // Rule B ask first: a fork must know whether to carry the parent's tags
       // before it creates the branch. Dismissing the dialog cancels the send —
       // the draft stays open for another try.
@@ -6850,12 +6873,32 @@ export async function sendDraftParallel(
   if (!draft?.text.trim() || state.draftSending) return false;
   const backend = state.activeBackend;
   const sentDraft = plainPersistedDraft();
+  const sentNodeId = draft.nodeId;
   state.draftSending = true;
   try {
+    let messageId = draft.atMessageId;
+    if (draft.contextMode === "none") {
+      const draftAnchor = draftForkAnchor({
+        sessionId: draft.sessionId,
+        atMessageId: draft.atMessageId,
+        nodeId: sentNodeId,
+      });
+      if (draftAnchor?.startsWith("local_")) {
+        try {
+          messageId = await resolveDraftForkAnchor(
+            { sessionId: draft.sessionId, atMessageId: draft.atMessageId, nodeId: sentNodeId },
+            backend,
+          );
+        } catch (error) {
+          state.actionError = error instanceof Error ? error.message : String(error);
+          return false;
+        }
+      } else messageId = draftAnchor;
+    }
     const accepted = await startParallelRound(
       {
         sessionId: draft.sessionId,
-        messageId: draft.contextMode === "none" ? draftForkAnchor(draft) : draft.atMessageId,
+        messageId,
         contextMode: draft.contextMode,
       },
       targets,
@@ -7570,9 +7613,16 @@ async function prepareDigest(
   const first = stories[0];
   if (!first) return null;
   const anchorSessionId = first.sessionId;
-  const anchorMessageId = first.selectedTurnId?.startsWith(`${anchorSessionId}:`)
+  let anchorMessageId = first.selectedTurnId?.startsWith(`${anchorSessionId}:`)
     ? first.selectedTurnId.slice(anchorSessionId.length + 1)
     : null;
+  if (anchorMessageId === null && first.selectedTurnId === null) {
+    anchorMessageId = sessionTipId(anchorSessionId);
+    if (anchorMessageId?.startsWith("local_")) {
+      state.actionError = t("state.digestPickPending");
+      return null;
+    }
+  }
   const directory =
     state.sessions.find((session) => session.id === anchorSessionId)?.directory ?? "";
   if (backend !== state.activeBackend || generation !== workspaceGeneration) return null;

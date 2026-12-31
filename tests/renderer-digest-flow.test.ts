@@ -312,6 +312,16 @@ describe("story digests", () => {
     expect(group.scope).toBe("story");
   });
 
+  it("anchors a whole-story digest at the real tip when no turn is locked", async () => {
+    const h = await bootState();
+    const storyB = required(h.stories.find((story) => story.sessionId === ROOT_B.id));
+    expect(storyB.selectedTurnId).toBeNull();
+
+    await runDigest(h, { stories: [storyB], scope: "story", model: null, length: "brief" });
+
+    expect(h.fork).toHaveBeenCalledWith("codex", ROOT_B.id, "b-u2", { context: "none" });
+  });
+
   it("sends both stories' turns as scoped material and records the version", async () => {
     const h = await bootState();
     await runDigest(h, { stories: h.stories, scope: "story", model: null, length: "brief" });
