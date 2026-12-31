@@ -404,10 +404,13 @@ export async function openDigestSource(
     const messageId = source.turnMessageId.startsWith(prefix)
       ? source.turnMessageId.slice(prefix.length)
       : null;
-    const rows =
-      state.messagesBySession[source.sessionId] ?? (await loadSessionMessages(source.sessionId));
+    const rows = await loadSessionMessages(source.sessionId, false);
     const found = messageId && rows?.some((row) => row.id === messageId && row.role === "user");
     if (!found) {
+      dropDigestPicks(
+        (pick) =>
+          pick.sessionId === source.sessionId && pick.selectedTurnId === source.turnMessageId,
+      );
       state.actionError = t("state.digestSourcesGone");
       return;
     }
@@ -7402,8 +7405,7 @@ async function loadStoryMessages(
   const messages: Record<string, readonly ChatMessage[]> = {};
   for (const id of path) {
     if (backend !== state.activeBackend) break;
-    messages[id] =
-      state.messagesBySession[id] ?? (await loadSessionMessages(id, false, backend)) ?? [];
+    messages[id] = (await loadSessionMessages(id, false, backend, true)) ?? [];
   }
   return messages;
 }

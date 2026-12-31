@@ -636,6 +636,45 @@ describe("canvas digest picks", () => {
     expect(h.store.digestPicks).toHaveLength(0);
   });
 
+  it("refreshes a digest source before jumping and drops a deleted pick", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab("sesA");
+    h.state.toggleDigestPick("sesA", "sesA:a-u2");
+    await h.state.openCanvasTab("sesB");
+    h.state.toggleDigestPick("sesB", "sesB:b-u2");
+    h.histories.set(
+      h.key("codex", "sesA"),
+      h.histories.get(h.key("codex", "sesA"))?.slice(0, 2) ?? [],
+    );
+
+    await h.state.openDigestSource({ sessionId: "sesA", turnMessageId: "sesA:a-u2" });
+
+    expect(h.store.selectedTurnId).not.toBe("sesA:a-u2");
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual(["sesB:b-u2"]);
+    expect(h.store.actionError).toContain("找不到原始回合");
+  });
+
+  it("refreshes digest material so a source deleted in another window is not sent", async () => {
+    const h = await bootState();
+    h.state.toggleDigestPick("sesA", "sesA:a-u2");
+    h.histories.set(
+      h.key("codex", "sesA"),
+      h.histories.get(h.key("codex", "sesA"))?.slice(0, 2) ?? [],
+    );
+
+    void h.state.startDigest({
+      stories: h.store.digestPicks.map((pick) => ({ ...pick })),
+      scope: "context",
+      length: "brief",
+      model: null,
+    });
+    await vi.advanceTimersByTimeAsync(5);
+
+    expect(h.fork).not.toHaveBeenCalled();
+    expect(h.prompt).not.toHaveBeenCalled();
+    expect(h.store.actionError).toContain("找不到可总结的回合");
+  });
+
   it("refuses a disappeared turn instead of sending a different answer", async () => {
     const h = await bootState();
     const ok = await h.state.startDigest({
