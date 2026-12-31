@@ -485,8 +485,54 @@ describe("sending", () => {
     h.state.setDraftText("从空白开始");
     h.state.setDraftContextMode("none");
     await h.state.sendDraft();
-    expect(h.api.fork).toHaveBeenCalledWith("opencode", "s1", null, { context: "none" });
+    // The tip's real id fixes the fork point; later parent turns must not move it.
+    expect(h.api.fork).toHaveBeenCalledWith("opencode", "s1", "u3", { context: "none" });
     expect(h.api.prompt).toHaveBeenCalledWith("opencode", "s1-empty", "从空白开始", null, []);
+  });
+
+  it("captures the empty-context fork anchor before the parent can advance", async () => {
+    const h = await bootState();
+    h.api.tags = async () => ({
+      sessions: { s1: ["执行"] },
+      colors: {},
+      forkPref: { s1: true },
+    });
+    await h.state.init();
+    const originalFork = h.api.fork;
+    h.api.fork = vi.fn(async (...args: Parameters<typeof originalFork>) => {
+      // A newer parent turn arrived after the composer opened but before the
+      // native fork was cut. The draft still belongs at u3.
+      h.api.messages = async () => [
+        message("u1", "user"),
+        message("a1", "assistant"),
+        message("u2", "user"),
+        message("a2", "assistant"),
+        message("u3", "user"),
+        message("a3", "assistant"),
+        message("u4", "user", { createdAt: 20 }),
+        message("a4", "assistant", { createdAt: 21 }),
+      ];
+      return originalFork(...args);
+    });
+    h.state.openDraft(TIP);
+    h.state.setDraftText("在主线推进期间分叉");
+    h.state.setDraftContextMode("none");
+
+    await h.state.sendDraft();
+
+    expect(h.api.fork).toHaveBeenCalledWith("opencode", "s1", "u3", { context: "none" });
+  });
+
+  it("forks an empty-context stub at the tip without inventing a message anchor", async () => {
+    const h = await bootState();
+    h.state.openDraft({ ...TIP, id: "s1::stub", kind: "stub", messageId: null } as TurnNode);
+    h.state.setDraftText("空会话的新分支");
+    h.state.setDraftContextMode("none");
+
+    await h.state.sendDraft();
+
+    expect(h.api.fork).toHaveBeenCalledWith("opencode", "s1", null, { context: "none" });
+    expect(h.api.prompt).toHaveBeenCalledWith("opencode", "s1-empty", "空会话的新分支", null, []);
   });
 
   it("does not resurrect the sent text on the next visit", async () => {

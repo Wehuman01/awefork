@@ -235,6 +235,24 @@ function isUnsentTurn(sessionId: string, turnId: string): boolean {
   return turnId.startsWith(`${sessionId}:local_`);
 }
 
+/**
+ * The local row is not the only unstable identity: once the backend assigns
+ * the prompt a real id, the tip's answer may still be streaming. That
+ * unfinished answer is not source material; earlier completed turns remain
+ * selectable.
+ */
+function isDigestTurnPending(sessionId: string, turnId: string | null): boolean {
+  if (turnId === null) return isRunningObserved(state.activeBackend, sessionId);
+  if (isUnsentTurn(sessionId, turnId)) return true;
+  if (!isRunningObserved(state.activeBackend, sessionId)) return false;
+  const messages = state.messagesBySession[sessionId] ?? [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index]?.role !== "user") continue;
+    return `${sessionId}:${messages[index]?.id}` === turnId;
+  }
+  return false;
+}
+
 /** Resolve a card's story to a pick; null when the window knows no root. */
 function digestPickOfCard(sessionId: string, turnId: string | null): DigestStoryPick | null {
   const rootId = storyRootOf(visibleSessions.value, state.lineage, sessionId);
@@ -283,25 +301,46 @@ export function selectDigestTurns(turnIds: readonly string[]): void {
   const nodes = new Map(turnGraph.value.nodes.map((node) => [node.id, node]));
   const shown = new Set(turnGraph.value.nodes.map((node) => node.sessionId));
   const ids = [...new Set(turnIds)];
-  const elsewhere = state.digestPicks.filter(
-    (pick) => pick.selectedTurnId === null || !shown.has(pick.sessionId),
+  const current = new Map(state.digestPicks.map((pick) => [pick.selectedTurnId, pick] as const));
+  const skippedRunning: string[] = [];
+  const resolved = ids
+    .flatMap((id) => {
+      const node = nodes.get(id);
+      if (node?.kind !== "turn" || isUnsentTurn(node.sessionId, node.id)) return [];
+      if (isDigestTurnPending(node.sessionId, node.id)) {
+        skippedRunning.push(id);
+        return [];
+      }
+      return [current.get(id) ?? digestPickOfCard(node.sessionId, id)];
+    })
+    .filter((pick): pick is DigestStoryPick => pick !== null);
+
+  // Replace this canvas's old set without moving retained picks (or picks from
+  // other tabs). Only new turns append, so the first source stays the host.
+  const resolvedIds = new Set(resolved.map((pick) => pick.selectedTurnId));
+  const merged = state.digestPicks.filter(
+    (pick) =>
+      pick.selectedTurnId === null ||
+      !shown.has(pick.sessionId) ||
+      resolvedIds.has(pick.selectedTurnId),
   );
-  const picks = ids.flatMap((id) => {
-    const node = nodes.get(id);
-    if (node?.kind !== "turn" || isUnsentTurn(node.sessionId, node.id)) return [];
-    const pick = digestPickOfCard(node.sessionId, node.id);
-    return pick ? [pick] : [];
-  });
-  state.digestPicks = [...elsewhere, ...picks].slice(0, MAX_DIGEST_STORIES);
+  for (const pick of resolved) {
+    const index = merged.findIndex((kept) => kept.selectedTurnId === pick.selectedTurnId);
+    if (index >= 0) merged[index] = pick;
+    else merged.push(pick);
+  }
+  state.digestPicks = merged.slice(0, MAX_DIGEST_STORIES);
   state.actionError =
-    elsewhere.length + picks.length > MAX_DIGEST_STORIES
+    merged.length > MAX_DIGEST_STORIES
       ? t("state.digestPicksMaxed", { max: MAX_DIGEST_STORIES })
-      : null;
+      : skippedRunning.length > 0
+        ? t("state.digestPickPending")
+        : null;
 }
 
 export function armDigestPick(sessionId: string, turnId: string | null = null): void {
   if (!digestEnabled.value || digestPickOrderOf(sessionId, turnId)) return;
-  if (turnId && isUnsentTurn(sessionId, turnId)) {
+  if (isDigestTurnPending(sessionId, turnId)) {
     state.actionError = t("state.digestPickPending");
     return;
   }
@@ -450,6 +489,16 @@ interface DraftState {
   model: ModelChoice | null;
   /** Files staged to go out with the next send. */
   attachments: DraftAttachment[];
+}
+
+/** The real turn a ✂ draft forks after, even when its persisted cut is the tip's null. */
+function draftForkAnchor(draft: DraftState): string | null {
+  if (draft.atMessageId) return draft.atMessageId;
+  const prefix = `${draft.sessionId}:`;
+  if (!draft.nodeId.startsWith(prefix) || draft.nodeId === `${draft.sessionId}::stub`) {
+    return null;
+  }
+  return draft.nodeId.slice(prefix.length);
 }
 
 /**
@@ -6397,20 +6446,19 @@ export async function sendDraft(): Promise<void> {
     // instead of firing an invisible run and writing over the new backend.
     if (stale()) return;
     if (sentDraft.atMessageId || sentDraft.contextMode === "none") {
+      // A tip's persisted atMessageId is null even when ✂ is on. Capture the
+      // real turn id from the frozen composer anchor before any await: otherwise
+      // the branch moves to a later parent turn on every graph rebuild.
+      const forkAtMessageId = draftForkAnchor(draft);
       // Rule B ask first: a fork must know whether to carry the parent's tags
       // before it creates the branch. Dismissing the dialog cancels the send —
       // the draft stays open for another try.
       const decision = await askForkTags(sentDraft.sessionId);
       if (decision.canceled) return;
       const inheritTags = decision.inherit ? [...tagsOf(sentDraft.sessionId)] : [];
-      const forked = await window.awefork.fork(
-        backend,
-        sentDraft.sessionId,
-        sentDraft.atMessageId,
-        {
-          context: sentDraft.contextMode === "none" ? "none" : "inherit",
-        },
-      );
+      const forked = await window.awefork.fork(backend, sentDraft.sessionId, forkAtMessageId, {
+        context: sentDraft.contextMode === "none" ? "none" : "inherit",
+      });
       // Inherited tags land even if the user switched backends mid-flight:
       // the fork is real, and it belongs to `backend`.
       await inheritTagsOnFork(backend, forked.id, inheritTags);
@@ -6790,7 +6838,7 @@ export async function sendDraftParallel(
     const accepted = await startParallelRound(
       {
         sessionId: draft.sessionId,
-        messageId: draft.atMessageId,
+        messageId: draft.contextMode === "none" ? draftForkAnchor(draft) : draft.atMessageId,
         contextMode: draft.contextMode,
       },
       targets,
@@ -7470,8 +7518,16 @@ async function prepareDigest(
   const materials: DigestStoryMaterial[] = [];
   const empty: string[] = [];
   for (const story of stories) {
+    if (isDigestTurnPending(story.sessionId, story.selectedTurnId)) {
+      state.actionError = t("state.digestPickPending");
+      return null;
+    }
     const material = await digestMaterialOf(story, request.scope, backend);
     if (backend !== state.activeBackend || generation !== workspaceGeneration) return null;
+    if (isDigestTurnPending(story.sessionId, story.selectedTurnId)) {
+      state.actionError = t("state.digestPickPending");
+      return null;
+    }
     if (material) materials.push(material);
     else empty.push(story.title);
   }
@@ -7535,6 +7591,12 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
   }
   state.digestDialogOpen = false;
   state.actionError = null;
+  // Material extraction awaits IPC. Recheck the picked rows after every load:
+  // a tip that was finished at click time may now be streaming.
+  if (stories.some((story) => isDigestTurnPending(story.sessionId, story.selectedTurnId))) {
+    state.actionError = t("state.digestPickPending");
+    return false;
+  }
 
   digestStarting = true;
   let prepared: PreparedDigest | null;
@@ -7575,6 +7637,9 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
   return true;
 }
 
+/** Groups with a re-summary reading material or cutting its branch. */
+const digestStartingGroups = new Set<string>();
+
 /**
  * Re-run a digest against its stories' current content. Each version is a
  * fresh fork — the earlier ones stay readable as history, exactly like a
@@ -7584,6 +7649,19 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
 export async function resummarizeDigest(groupId: string): Promise<void> {
   const group = digestGroups.find((item) => item.id === groupId);
   if (!group || group.status === "running" || group.backend !== state.activeBackend) return;
+  if (digestStartingGroups.has(groupId)) {
+    state.actionError = t("state.digestStarting");
+    return;
+  }
+  digestStartingGroups.add(groupId);
+  try {
+    await resummarizeDigestNow(group);
+  } finally {
+    digestStartingGroups.delete(groupId);
+  }
+}
+
+async function resummarizeDigestNow(group: DigestGroup): Promise<void> {
   const generation = workspaceGeneration;
   state.actionError = null;
   const materials: DigestStoryMaterial[] = [];

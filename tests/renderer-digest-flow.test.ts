@@ -431,6 +431,49 @@ describe("story digests", () => {
     expect(h.state.digestGroupForSession("codex", firstSummaryId ?? "")).toBe(group);
   });
 
+  it("refuses a second re-summary while the first is still cutting its branch", async () => {
+    const h = await bootState();
+    await runDigest(h, { stories: h.stories, scope: "context", model: null, length: "brief" });
+    const group = required(h.state.digestGroups[0]);
+    const firstSummaryId = group.summarySessionId;
+    const realFork = h.fork.getMockImplementation();
+    expect(realFork).toBeTypeOf("function");
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.fork.mockImplementationOnce(async (...args) => {
+      await gate;
+      return realFork?.(...args);
+    });
+
+    h.holdPrompts();
+    const first = h.state.resummarizeDigest(group.id);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(h.fork).toHaveBeenCalledTimes(2);
+    const second = h.state.resummarizeDigest(group.id);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(h.fork).toHaveBeenCalledTimes(2);
+    expect(h.store.actionError).toContain("稍候");
+
+    release();
+    await vi.advanceTimersByTimeAsync(5);
+    h.releasePrompts();
+    const secondId = group.summarySessionId ?? "";
+    expect(secondId).not.toBe(firstSummaryId);
+    h.emit({ type: "message.started", sessionId: secondId, messageId: `ans-${secondId}` });
+    h.append(secondId, row(`ans-${secondId}`, "assistant", "第二次总结"));
+    h.emit({ type: "session.idle", sessionId: secondId });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await first;
+    await second;
+
+    expect(h.fork).toHaveBeenCalledTimes(2);
+    expect(group.versions.map((version) => version.sessionId)).toEqual([firstSummaryId, secondId]);
+    expect(group.summarySessionId).toBe(secondId);
+    expect(group.text).toBe("第二次总结");
+  });
+
   it("restores a persisted digest as inert history", async () => {
     const restored = normalizeDigestGroup({
       id: "digest-old",

@@ -698,6 +698,40 @@ describe("parallel reading groups", () => {
     expect(h.fork).toHaveBeenCalledWith("codex", ANCHOR.id, "m1", { context: "none" });
   });
 
+  it("anchors a ✂ tip draft's parallel round at the real tip turn", async () => {
+    const h = await bootState();
+    h.histories.set(h.key("codex", ANCHOR.id), [row("m1", "user", "已经完成的上一轮")]);
+    await h.state.selectSession(ANCHOR.id);
+    h.state.openDraft({
+      id: `${ANCHOR.id}:m1`,
+      kind: "turn",
+      sessionId: ANCHOR.id,
+      messageId: "m1",
+      title: "已经完成的上一轮",
+      preview: "",
+      toolNames: [],
+      modelIds: [],
+      model: null,
+      createdAt: 1,
+      durationMs: null,
+      outputTokens: 0,
+      error: null,
+      col: 0,
+      row: 0,
+      x: 0,
+      y: 0,
+      height: 100,
+    });
+    expect(h.store.draft?.atMessageId).toBeNull();
+    h.state.setDraftContextMode("none");
+    h.state.setDraftText("从当前末尾切开");
+
+    expect(await h.state.sendDraftParallel(MODELS.slice(0, 2), SETTINGS)).toBe(true);
+
+    expect(h.fork).toHaveBeenCalledWith("codex", ANCHOR.id, "m1", { context: "none" });
+    expect(h.fork).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps a failed re-summary from discarding the previous summary", async () => {
     const h = await bootState();
     await h.state.sendParallelPrompt(MODELS.slice(0, 2), QUESTION, [], SETTINGS);

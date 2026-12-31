@@ -341,6 +341,7 @@ describe("canvas digest picks", () => {
 
   it("replaces a marquee selection with exact turns and preserves tip picks", async () => {
     const h = await bootState();
+    h.state.armDigestPick(ROOT_A.id, null);
     // Only graph nodes resolve to picks; the scripted IPC loads them on demand.
     const graphIds = h.state.turnGraph.value.nodes
       .filter((node) => node.kind === "turn")
@@ -349,10 +350,55 @@ describe("canvas digest picks", () => {
     const second = graphIds[1];
     expect(first && second).toBeTruthy();
     h.state.selectDigestTurns([first as string, second as string]);
-    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([first, second]);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([null, first, second]);
     h.state.selectDigestTurns([]);
-    expect(h.store.digestPicks).toEqual([]);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([null]);
     expect(h.store.digestPicking).toBe(true);
+  });
+
+  it("keeps selections from other tabs in place when a marquee appends turns", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab(ROOT_A.id);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u1`);
+    await h.state.openCanvasTab(ROOT_B.id);
+    h.state.toggleDigestPick(ROOT_B.id, `${ROOT_B.id}:b-u1`);
+    await h.state.openCanvasTab(ROOT_A.id);
+
+    // The marquee includes the prior A pick; it keeps its original position,
+    // and the first selected source (the digest's host) does not change.
+    h.state.selectDigestTurns([`${ROOT_A.id}:a-u1`, `${ROOT_A.id}:a-u2`]);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([
+      `${ROOT_A.id}:a-u1`,
+      `${ROOT_B.id}:b-u1`,
+      `${ROOT_A.id}:a-u2`,
+    ]);
+  });
+
+  it("keeps the first source when returning to an earlier tab and extending a marquee", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab(ROOT_A.id);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u1`);
+    await h.state.openCanvasTab(ROOT_B.id);
+    h.state.toggleDigestPick(ROOT_B.id, `${ROOT_B.id}:b-u1`);
+    await h.state.openCanvasTab(ROOT_A.id);
+
+    // selectAnswers supplies every canvas turn, including the existing pick.
+    h.state.selectDigestTurns(h.state.turnGraph.value.nodes.map((node) => node.id));
+
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([
+      `${ROOT_A.id}:a-u1`,
+      `${ROOT_B.id}:b-u1`,
+      `${ROOT_A.id}:a-u2`,
+    ]);
+    h.holdPrompts();
+    void h.state.startDigest({
+      stories: h.store.digestPicks.map((pick) => ({ ...pick })),
+      scope: "context",
+      length: "brief",
+      model: null,
+    });
+    await vi.advanceTimersByTimeAsync(5);
+    expect(h.fork.mock.calls.at(-1)?.slice(0, 3)).toEqual(["codex", ROOT_A.id, "a-u1"]);
   });
 
   it("clears the whole selection on cancel", async () => {
@@ -373,6 +419,61 @@ describe("canvas digest picks", () => {
     expect(h.store.actionError).toContain("完成后再选择");
     h.state.selectDigestTurns([`${ROOT_A.id}:local_1_0`, `${ROOT_A.id}:a-u1`]);
     expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([`${ROOT_A.id}:a-u1`]);
+  });
+
+  it("refuses a running tip even after the server assigns it a real message id", async () => {
+    const h = await bootState();
+    h.append(ROOT_A.id, row("a-live", "user", "正在生成的问题"));
+    h.append(
+      ROOT_A.id,
+      row("a-live-reply", "assistant", "只写了一半", { completedAt: null, finish: null }),
+    );
+    await h.state.selectSession(ROOT_A.id);
+    h.emit({ type: "message.started", sessionId: ROOT_A.id, messageId: "a-live-reply" });
+
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-live`);
+    h.state.selectDigestTurns([`${ROOT_A.id}:a-u1`, `${ROOT_A.id}:a-live`]);
+
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([`${ROOT_A.id}:a-u1`]);
+    expect(h.store.actionError).toContain("完成后再选择");
+  });
+
+  it("refuses a running story tip when no exact completed turn was picked", async () => {
+    const h = await bootState();
+    h.emit({ type: "message.started", sessionId: ROOT_A.id, messageId: "a-live-reply" });
+
+    h.state.armDigestPick(ROOT_A.id, null);
+
+    expect(h.store.digestPicks).toEqual([]);
+    expect(h.store.actionError).toContain("完成后再选择");
+  });
+
+  it("refuses a running tip at send time even if it was picked before the run started", async () => {
+    const h = await bootState();
+    h.append(ROOT_A.id, row("a-live", "user", "正在生成的问题"));
+    h.append(
+      ROOT_A.id,
+      row("a-live-reply", "assistant", "只写了一半", { completedAt: null, finish: null }),
+    );
+    await h.state.selectSession(ROOT_A.id);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-live`);
+    expect(h.store.digestPicks).toHaveLength(1);
+
+    h.emit({ type: "message.started", sessionId: ROOT_A.id, messageId: "a-live-reply" });
+    const started = h.state.startDigest({
+      stories: h.store.digestPicks.map((pick) => ({ ...pick })),
+      scope: "context",
+      length: "brief",
+      model: null,
+    });
+
+    await vi.advanceTimersByTimeAsync(5);
+    expect(await started).toBe(false);
+    h.emit({ type: "session.idle", sessionId: ROOT_A.id });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.fork).not.toHaveBeenCalled();
+    expect(h.prompt).not.toHaveBeenCalled();
+    expect(h.store.actionError).toContain("完成后再选择");
   });
 
   it("keeps picks from other story tabs when a marquee replaces this canvas's", async () => {
