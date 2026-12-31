@@ -7577,6 +7577,30 @@ interface PreparedDigest {
   directory: string;
 }
 
+interface DigestSnapshot {
+  status: DigestGroup["status"];
+  text: string;
+  summarySessionId: string | null;
+  sources: DigestStorySource[];
+}
+
+function snapshotDigest(group: DigestGroup): DigestSnapshot {
+  return {
+    status: group.status,
+    text: group.text,
+    summarySessionId: group.summarySessionId,
+    sources: group.sources.map((source) => ({ ...source })),
+  };
+}
+
+function restoreDigestSnapshot(group: DigestGroup, snapshot: DigestSnapshot, error: string): void {
+  group.status = snapshot.status;
+  group.text = snapshot.text;
+  group.summarySessionId = snapshot.summarySessionId;
+  group.sources = snapshot.sources;
+  group.error = error;
+}
+
 /**
  * Read every picked story and cut the summary branch. Null — with the
  * reason on the toast — when the request cannot run.
@@ -7742,6 +7766,7 @@ export async function resummarizeDigest(groupId: string): Promise<void> {
 
 async function resummarizeDigestNow(group: DigestGroup): Promise<void> {
   const generation = workspaceGeneration;
+  const previous = snapshotDigest(group);
   state.actionError = null;
   const materials: DigestStoryMaterial[] = [];
   for (const source of group.sources) {
@@ -7776,10 +7801,13 @@ async function resummarizeDigestNow(group: DigestGroup): Promise<void> {
       { context: "none" },
     );
   } catch (error) {
-    group.status = "failed";
-    group.error = t("state.digestForkFailed", {
-      error: error instanceof Error ? error.message : String(error),
-    });
+    restoreDigestSnapshot(
+      group,
+      previous,
+      t("state.digestForkFailed", {
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
     persistDigest(group);
     return;
   }
@@ -7788,7 +7816,7 @@ async function resummarizeDigestNow(group: DigestGroup): Promise<void> {
   // not the ones the previous version read.
   group.sources = materials.map(sourceRecordOf);
   persistDigest(group);
-  await runDigestSummary(group, materials, generation);
+  await runDigestSummary(group, materials, generation, previous);
 }
 
 /**
@@ -7801,6 +7829,7 @@ async function runDigestSummary(
   group: DigestGroup,
   materials: readonly DigestStoryMaterial[],
   generation: number,
+  previous?: DigestSnapshot,
 ): Promise<void> {
   const summarySessionId = group.summarySessionId;
   if (!summarySessionId) return;
@@ -7831,10 +7860,10 @@ async function runDigestSummary(
       if (reply.status !== "unknown") break;
       if (attempt < 2) await pauseParallelPoll();
     }
-    group.status = reply.status;
-    group.error = reply.error ?? (reply.status === "failed" ? t("state.digestNoText") : null);
     if (reply.status === "done") {
+      group.status = "done";
       group.text = reply.text;
+      group.error = null;
       group.versions.push({
         version: (group.versions.at(-1)?.version ?? 0) + 1,
         sessionId: summarySessionId,
@@ -7842,10 +7871,21 @@ async function runDigestSummary(
         scope: group.scope,
         sources: group.sources.map((source) => ({ ...source })),
       });
+    } else {
+      const error = reply.error ?? (reply.status === "failed" ? t("state.digestNoText") : null);
+      if (previous) restoreDigestSnapshot(group, previous, error ?? t("state.digestNoText"));
+      else {
+        group.status = reply.status;
+        group.error = error;
+      }
     }
   } catch (error) {
-    group.status = "failed";
-    group.error = error instanceof Error ? error.message : String(error);
+    const message = error instanceof Error ? error.message : String(error);
+    if (previous) restoreDigestSnapshot(group, previous, message);
+    else {
+      group.status = "failed";
+      group.error = message;
+    }
   }
   // The outcome (and this version's session) is on record now — including
   // the failure paths, so a restored digest never claims a summary that
@@ -7856,8 +7896,14 @@ async function runDigestSummary(
     // Land on the digest card: the user asked for this summary, and the
     // canvas has it — a jump they would otherwise have to hunt for. The
     // summary run takes minutes: a tab clicked meanwhile is not taken over.
-    if (generation === workspaceGeneration) {
-      void landFromSource(group.anchorSessionId, summarySessionId, {}, group.backend, generation);
+    if (generation === workspaceGeneration && group.status === "done" && group.summarySessionId) {
+      void landFromSource(
+        group.anchorSessionId,
+        group.summarySessionId,
+        {},
+        group.backend,
+        generation,
+      );
     }
   }
 }

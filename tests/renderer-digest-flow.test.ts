@@ -591,6 +591,60 @@ describe("story digests", () => {
     view.app.unmount();
   });
 
+  it("keeps the last successful digest when a re-summary fork fails", async () => {
+    const h = await bootState();
+    await runDigest(h, { stories: h.stories, scope: "story", model: null, length: "brief" });
+    const group = required(h.state.digestGroups[0]);
+    const summaryId = group.summarySessionId;
+    h.fork.mockRejectedValueOnce(new Error("fork rejected"));
+
+    await h.state.resummarizeDigest(group.id);
+
+    expect(group.status).toBe("done");
+    expect(group.text).toBe("跨故事总结完成");
+    expect(group.summarySessionId).toBe(summaryId);
+    expect(group.versions).toHaveLength(1);
+    expect(group.error).toContain("fork rejected");
+  });
+
+  it("restores the last successful digest when a re-summary prompt fails", async () => {
+    const h = await bootState();
+    await runDigest(h, { stories: h.stories, scope: "story", model: null, length: "brief" });
+    const group = required(h.state.digestGroups[0]);
+    const summaryId = group.summarySessionId;
+    const sources = group.sources.map((source) => ({ ...source }));
+    h.prompt.mockRejectedValueOnce(new Error("prompt rejected"));
+
+    await h.state.resummarizeDigest(group.id);
+
+    expect(group.status).toBe("done");
+    expect(group.text).toBe("跨故事总结完成");
+    expect(group.summarySessionId).toBe(summaryId);
+    expect(group.sources).toEqual(sources);
+    expect(group.versions).toHaveLength(1);
+    expect(group.error).toContain("prompt rejected");
+  });
+
+  it("shows the previous summary alongside a failed re-summary notice", async () => {
+    const h = await bootState();
+    await runDigest(h, { stories: h.stories, scope: "story", model: null, length: "brief" });
+    const group = required(h.state.digestGroups[0]);
+    const Results = (await import("../src/renderer/src/components/digest-results.vue")).default;
+    const view = await mountVueForTest(Results, {
+      group,
+      viewingSessionId: group.summarySessionId,
+    });
+    expect(view.byClass("dg-text")).toBeTruthy();
+
+    h.fork.mockRejectedValueOnce(new Error("fork rejected"));
+    await h.state.resummarizeDigest(group.id);
+    await view.tick();
+
+    expect(view.requireByClass("dg-error").text).toContain("fork rejected");
+    expect(view.textOf(view.requireByClass("dg-text"))).toContain("跨故事总结完成");
+    view.app.unmount();
+  });
+
   it("restores a persisted digest as inert history", async () => {
     const restored = normalizeDigestGroup({
       id: "digest-old",

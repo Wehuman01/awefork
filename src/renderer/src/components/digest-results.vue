@@ -6,6 +6,7 @@
       <span v-if="historical" class="dg-historical" :title="dt('historical')">{{ dt("historical") }}</span>
     </header>
 
+    <p v-if="!historical && group.status !== 'running' && group.error" class="dg-error">{{ group.error }}</p>
     <!-- An earlier version is read-only history: its own text is on record,
          whatever became of the newest run (failed, unknown or in flight). -->
     <template v-if="historical">
@@ -14,7 +15,6 @@
     </template>
     <p v-else-if="group.status === 'running'" class="dg-running">{{ dt("running") }}</p>
     <template v-else-if="group.status === 'failed'">
-      <p class="dg-error">{{ group.error ?? dt("failed") }}</p>
       <p class="dg-hint">{{ dt("failed") }}</p>
     </template>
     <p v-else-if="group.status === 'unknown'" class="dg-hint">{{ dt("unknown") }}</p>
