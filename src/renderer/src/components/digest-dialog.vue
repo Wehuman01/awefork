@@ -12,7 +12,7 @@
           <span v-for="(pick, index) in picks" :key="sourceKey(pick)" :title="pick.title">
             <b>{{ index + 1 }}</b>{{ pick.title }}
           </span>
-          <span v-if="!picks.length" class="cs-empty">{{ dt('noSources') }}</span>
+          <span v-if="!picks.length" class="cs-empty">{{ canvasMode ? dt('noSources') : dt('noStories') }}</span>
         </div>
         <p v-if="!canvasMode" class="cs-hint">{{ dt('storyHint') }}</p>
         <div v-if="!canvasMode" class="cs-story-list">
@@ -108,11 +108,12 @@ const canStart = computed(
     !running.value &&
     (mode.value !== "custom" || instructions.value.trim().length > 0),
 );
-const destination = computed(
-  () =>
-    picks.value[0]?.title ||
-    digestStoryOptions.value.find((o) => picked.value.includes(o.tabId))?.title ||
-    "",
+const destination = computed(() =>
+  // The digest is hosted on the FIRST pick, in pick order — not on whichever
+  // picked story happens to sit leftmost in the tab strip.
+  canvasMode.value
+    ? (picks.value[0]?.title ?? "")
+    : (digestStoryOptions.value.find((o) => o.tabId === picked.value[0])?.title ?? ""),
 );
 const methods = computed(() => [
   { id: "synthesize" as const, icon: "✧", label: dt("synthesize"), hint: dt("synthesizeHint") },
@@ -154,6 +155,11 @@ watch(
     }
     model.value = defaultDigestModel.value;
     scope.value = canvasMode.value ? "context" : "story";
+    // Requirements belong to the summary they were typed for: one
+    // selection's instructions — and the custom mode that needs them —
+    // never travel to the next selection, which may be another project's.
+    mode.value = "synthesize";
+    instructions.value = "";
     // Esc closes from wherever focus is — the trigger button stays focused.
     window.addEventListener("keydown", onKeydown);
     onCleanup(() => window.removeEventListener("keydown", onKeydown));

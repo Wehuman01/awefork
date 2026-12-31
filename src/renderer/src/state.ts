@@ -78,6 +78,7 @@ import {
   buildDigestPrompt,
   buildDigestStoryMaterial,
   type DigestStoryMaterial,
+  type DigestTurn,
   digestTurnsOfSession,
   sourceRecordOf,
 } from "./digest-sources";
@@ -219,6 +220,21 @@ export interface DigestStoryPick {
   title: string;
 }
 
+/** One selected answer together with the pick that names it. */
+export interface PickedTurn {
+  pick: DigestStoryPick;
+  turn: DigestTurn;
+}
+
+/**
+ * A prompt just sent shows under a temporary `local_*` row until the
+ * server's own row lands under its real id. A pick made on it could not
+ * survive that swap, so the turn waits for its answer's real row.
+ */
+function isUnsentTurn(sessionId: string, turnId: string): boolean {
+  return turnId.startsWith(`${sessionId}:local_`);
+}
+
 /** Resolve a card's story to a pick; null when the window knows no root. */
 function digestPickOfCard(sessionId: string, turnId: string | null): DigestStoryPick | null {
   const rootId = storyRootOf(visibleSessions.value, state.lineage, sessionId);
@@ -256,29 +272,39 @@ export function beginDigestPicks(): void {
   state.digestPicking = true;
 }
 
-/** Replace a marquee selection with exact graph turns, preserving their pick order. */
+/**
+ * Replace this canvas's picks with exact graph turns, in the given order.
+ * Picks this canvas cannot show belong to other story tabs (or name a
+ * story's tip): a marquee drawn here must not throw them away.
+ */
 export function selectDigestTurns(turnIds: readonly string[]): void {
   if (!digestEnabled.value) return;
   beginDigestPicks();
+  const nodes = new Map(turnGraph.value.nodes.map((node) => [node.id, node]));
+  const shown = new Set(turnGraph.value.nodes.map((node) => node.sessionId));
   const ids = [...new Set(turnIds)];
-  const picks = ids
-    .slice(0, MAX_DIGEST_STORIES)
-    .flatMap((id) => {
-      const node = turnGraph.value.nodes.find((item) => item.id === id && item.kind === "turn");
-      return node ? [digestPickOfCard(node.sessionId, node.id)] : [];
-    })
-    .filter((pick): pick is DigestStoryPick => pick !== null);
-  // Tip picks carry no turn id, so a box drawn over the canvas leaves them alone.
-  const tips = state.digestPicks.filter((pick) => pick.selectedTurnId === null);
-  state.digestPicks = [...tips, ...picks].slice(0, MAX_DIGEST_STORIES);
+  const elsewhere = state.digestPicks.filter(
+    (pick) => pick.selectedTurnId === null || !shown.has(pick.sessionId),
+  );
+  const picks = ids.flatMap((id) => {
+    const node = nodes.get(id);
+    if (node?.kind !== "turn" || isUnsentTurn(node.sessionId, node.id)) return [];
+    const pick = digestPickOfCard(node.sessionId, node.id);
+    return pick ? [pick] : [];
+  });
+  state.digestPicks = [...elsewhere, ...picks].slice(0, MAX_DIGEST_STORIES);
   state.actionError =
-    tips.length + ids.length > MAX_DIGEST_STORIES
+    elsewhere.length + picks.length > MAX_DIGEST_STORIES
       ? t("state.digestPicksMaxed", { max: MAX_DIGEST_STORIES })
       : null;
 }
 
 export function armDigestPick(sessionId: string, turnId: string | null = null): void {
   if (!digestEnabled.value || digestPickOrderOf(sessionId, turnId)) return;
+  if (turnId && isUnsentTurn(sessionId, turnId)) {
+    state.actionError = t("state.digestPickPending");
+    return;
+  }
   if (state.digestPicks.length >= MAX_DIGEST_STORIES) {
     state.actionError = t("state.digestPicksMaxed", { max: MAX_DIGEST_STORIES });
     return;
@@ -309,8 +335,12 @@ export function cancelDigestPicks(): void {
   state.digestDialogOpen = false;
 }
 
-/** The same exact answers feed local comparison and copy, even across canvas tabs. */
-export const pickedTurns = computed(() =>
+/**
+ * The same exact answers feed local comparison and copy, even across canvas
+ * tabs. Each carries its own pick: a list built from these must never line
+ * two arrays up by position, or a vanished turn labels its neighbour's text.
+ */
+export const pickedTurns = computed<PickedTurn[]>(() =>
   state.digestPicks.flatMap((pick) => {
     const turns = digestTurnsOfSession(
       pick.sessionId,
@@ -319,7 +349,7 @@ export const pickedTurns = computed(() =>
     const turn = pick.selectedTurnId
       ? turns.find((t) => `${t.sessionId}:${t.messageId}` === pick.selectedTurnId)
       : turns.at(-1);
-    return turn ? [turn] : [];
+    return turn ? [{ pick, turn }] : [];
   }),
 );
 
@@ -899,15 +929,20 @@ export const visibleSessions = computed<SessionSummary[]>(() => {
   );
 });
 
+/**
+ * Remove the picks `stale` matches. The dialog closes with them: a summary
+ * must never start on a set other than the one the user last saw.
+ */
+function dropDigestPicks(stale: (pick: DigestStoryPick) => boolean): void {
+  if (!state.digestPicks.some(stale)) return;
+  state.digestPicks = state.digestPicks.filter((pick) => !stale(pick));
+  state.digestDialogOpen = false;
+}
+
 // A single-session delete or archive must never act on the rest of the selection.
 watch(visibleSessions, (sessions) => {
-  if (!state.digestPicks.length) return;
-  const remaining = state.digestPicks.filter((pick) =>
-    sessions.some((s) => s.id === pick.sessionId),
-  );
-  if (remaining.length === state.digestPicks.length) return;
-  state.digestPicks = remaining;
-  state.digestDialogOpen = false;
+  const shown = new Set(sessions.map((session) => session.id));
+  dropDigestPicks((pick) => !shown.has(pick.sessionId));
 });
 
 /**
@@ -5044,6 +5079,12 @@ export async function deleteTurn(node: TurnNode): Promise<void> {
   // or stopped halfway; the session's updatedAt changed either way.
   messageLoads.invalidate(backend, sessionId);
   await loadSessionMessages(sessionId, true, backend);
+  // The card the user deleted is gone from the rows the canvas draws: its
+  // pick goes with it, or the toolbar keeps counting a turn nothing can show.
+  const rows = backend === state.activeBackend ? (state.messagesBySession[sessionId] ?? []) : [];
+  if (!rows.some((message) => message.id === node.messageId)) {
+    dropDigestPicks((pick) => pick.selectedTurnId === node.id);
+  }
   if (backend === state.activeBackend) void refreshSessions();
 }
 
@@ -7407,6 +7448,69 @@ export interface DigestRequest extends DigestPreferences {
   length: "brief" | "standard";
 }
 
+/** What a digest needs before its summary can run: material, host and branch. */
+interface PreparedDigest {
+  materials: DigestStoryMaterial[];
+  forked: SessionSummary;
+  anchorSessionId: string;
+  anchorMessageId: string | null;
+  directory: string;
+}
+
+/**
+ * Read every picked story and cut the summary branch. Null — with the
+ * reason on the toast — when the request cannot run.
+ */
+async function prepareDigest(
+  request: DigestRequest,
+  backend: BackendId,
+  generation: number,
+): Promise<PreparedDigest | null> {
+  const { stories } = request;
+  const materials: DigestStoryMaterial[] = [];
+  const empty: string[] = [];
+  for (const story of stories) {
+    const material = await digestMaterialOf(story, request.scope, backend);
+    if (backend !== state.activeBackend || generation !== workspaceGeneration) return null;
+    if (material) materials.push(material);
+    else empty.push(story.title);
+  }
+  if (empty.length) {
+    state.actionError = t("state.digestNoTurns", { titles: empty.join(listSep.value) });
+    return null;
+  }
+
+  // The first story hosts the digest: its parked tip is the fork base and
+  // its clicked turn (when it has one) is where the ✂ branch hangs.
+  const first = stories[0];
+  if (!first) return null;
+  const anchorSessionId = first.sessionId;
+  const anchorMessageId = first.selectedTurnId?.startsWith(`${anchorSessionId}:`)
+    ? first.selectedTurnId.slice(anchorSessionId.length + 1)
+    : null;
+  const directory =
+    state.sessions.find((session) => session.id === anchorSessionId)?.directory ?? "";
+  if (backend !== state.activeBackend || generation !== workspaceGeneration) return null;
+  try {
+    const forked = await window.awefork.fork(backend, anchorSessionId, anchorMessageId, {
+      context: "none",
+    });
+    return { materials, forked, anchorSessionId, anchorMessageId, directory };
+  } catch (error) {
+    state.actionError = t("state.digestForkFailed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * True while a start is reading its material or cutting its branch. The
+ * dialog closes the moment a request is accepted, so in that window a
+ * second click would cut a second branch for the very same selection.
+ */
+let digestStarting = false;
+
 /**
  * Summarize the picked stories. The summary lands as a ✂ empty-context
  * fork on the first story's tree — the same shape a round's summary takes,
@@ -7425,44 +7529,22 @@ export async function startDigest(request: DigestRequest): Promise<boolean> {
   }
   if (request.method === "custom" && !request.instructions?.trim()) return false;
   if (stories.length === 0) return false;
+  if (digestStarting) {
+    state.actionError = t("state.digestStarting");
+    return false;
+  }
   state.digestDialogOpen = false;
   state.actionError = null;
 
-  const materials: DigestStoryMaterial[] = [];
-  const empty: string[] = [];
-  for (const story of stories) {
-    const material = await digestMaterialOf(story, request.scope, backend);
-    if (backend !== state.activeBackend || generation !== workspaceGeneration) return false;
-    if (material) materials.push(material);
-    else empty.push(story.title);
-  }
-  if (empty.length) {
-    state.actionError = t("state.digestNoTurns", { titles: empty.join(listSep.value) });
-    return false;
-  }
-
-  // The first story hosts the digest: its parked tip is the fork base and
-  // its clicked turn (when it has one) is where the ✂ branch hangs.
-  const first = stories[0];
-  if (!first) return false;
-  const anchorSessionId = first.sessionId;
-  const anchorMessageId = first.selectedTurnId?.startsWith(`${anchorSessionId}:`)
-    ? first.selectedTurnId.slice(anchorSessionId.length + 1)
-    : null;
-  const directory =
-    state.sessions.find((session) => session.id === anchorSessionId)?.directory ?? "";
-  if (backend !== state.activeBackend || generation !== workspaceGeneration) return false;
-  let forked: SessionSummary;
+  digestStarting = true;
+  let prepared: PreparedDigest | null;
   try {
-    forked = await window.awefork.fork(backend, anchorSessionId, anchorMessageId, {
-      context: "none",
-    });
-  } catch (error) {
-    state.actionError = t("state.digestForkFailed", {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return false;
+    prepared = await prepareDigest(request, backend, generation);
+  } finally {
+    digestStarting = false;
   }
+  if (!prepared) return false;
+  const { materials, forked, anchorSessionId, anchorMessageId, directory } = prepared;
   // The selection is consumed: the floating bar disarms so canvas clicks
   // select again, and the digest's own ✦ card is the surface from here.
   if (picksAtStart === state.digestPicks) cancelDigestPicks();

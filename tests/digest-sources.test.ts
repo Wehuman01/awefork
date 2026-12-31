@@ -3,6 +3,7 @@ import {
   buildDigestPrompt,
   buildDigestStoryMaterial,
   type DigestStoryInput,
+  digestReplyOf,
   digestTurnsOfSession,
   MAX_TURNS_PER_STORY,
   sourceRecordOf,
@@ -173,6 +174,25 @@ describe("buildDigestStoryMaterial — turn scope", () => {
       input({ scope: "turn", selectedTurnId: "ses_0:u_gone" }),
     );
     expect(material.turns).toEqual([]);
+  });
+});
+
+describe("digestReplyOf", () => {
+  it("reads the reply to the summary prompt, never a later follow-up's answer", () => {
+    const text = digestReplyOf([
+      user("q", "总结输入"),
+      assistant("a", " 总结正文 "),
+      user("q2", "追问"),
+      assistant("a2", "追问的回答"),
+    ]);
+    expect(text).toBe("总结正文");
+  });
+
+  it("is empty until the summary's own reply completes", () => {
+    const streaming = { ...assistant("a", "半截"), completedAt: null };
+    expect(digestReplyOf([user("q", "总结输入"), streaming])).toBe("");
+    expect(digestReplyOf([user("q", "总结输入")])).toBe("");
+    expect(digestReplyOf([])).toBe("");
   });
 });
 

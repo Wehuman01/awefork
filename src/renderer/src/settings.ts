@@ -398,7 +398,13 @@ export function normalizeSettings(raw: unknown): Settings {
       parallelModels: pickBool(labs.parallelModels, d.labs.parallelModels),
       canvasSelection: pickBool(
         labs.canvasSelection,
-        pickBool(parallel.digest, d.labs.canvasSelection),
+        // The legacy digest lived behind the multi-model switch: its opt-out
+        // only speaks for someone who had the digest, never for a user whose
+        // stale nested row was simply never reachable.
+        pickBool(
+          labs.parallelModels === true ? parallel.digest : undefined,
+          d.labs.canvasSelection,
+        ),
       ),
       digestModel: pickModelChoice(labs.digestModel),
       sessionOverview: pickBool(labs.sessionOverview, d.labs.sessionOverview),

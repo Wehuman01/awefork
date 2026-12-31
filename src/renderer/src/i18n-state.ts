@@ -86,6 +86,14 @@ export const dict: Record<string, Entry> = {
     zh: "创建总结分支失败：{error}",
     en: "Could not create the digest branch: {error}",
   },
+  "state.digestStarting": {
+    zh: "上一份总结还在创建，请稍候再试。",
+    en: "The previous summary is still being created — try again in a moment.",
+  },
+  "state.digestPickPending": {
+    zh: "这个回合的回答还在生成，完成后再选择。",
+    en: "This turn's answer is still being written. Select it once it finishes.",
+  },
   "state.digestTimeout": {
     zh: "总结长时间没有完成，可能后端已断开。可重新总结。",
     en: "The digest never finished — the backend may have dropped. Summarize again.",

@@ -39,15 +39,15 @@ import type { DigestStorySource } from "../../../shared/digest-types";
 import { dt } from "../digest-i18n";
 import { flashNotice } from "../files";
 import { t } from "../i18n";
-import { MAX_DIGEST_STORIES, openDigestSource, pickedTurns, store } from "../state";
+import { MAX_DIGEST_STORIES, openDigestSource, pickedTurns } from "../state";
 import { MarkdownView } from "./markdown-view";
 
 const emit = defineEmits<{ summarize: [] }>();
 const visible = ref(false);
 const sources = computed(() =>
-  pickedTurns.value.map((turn, index) => ({
+  pickedTurns.value.map(({ pick, turn }) => ({
     key: `${turn.sessionId}:${turn.messageId}`,
-    title: store.digestPicks[index]?.title ?? turn.title,
+    title: pick.title,
     sessionId: turn.sessionId,
     turnMessageId: `${turn.sessionId}:${turn.messageId}`,
     prompt: turn.prompt,

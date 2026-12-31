@@ -269,7 +269,7 @@
             <span>{{ t("canvas.digestSources") }}</span>
             <button
               v-for="(source, index) in digestSummaryOf(node)?.sources ?? []"
-              :key="source.turnMessageId ?? source.sessionId"
+              :key="`${source.turnMessageId ?? source.sessionId}:${index}`"
               type="button"
               :title="t('canvas.digestOpenSource', { title: source.title })"
               @click.stop="openDigestSource(source)"
@@ -599,7 +599,6 @@ import {
   isSessionTip,
   isTurnDelete,
   isTurnMarked,
-  MAX_DIGEST_STORIES,
   openDigestSource,
   openDraft,
   parallelGroups,
@@ -1308,6 +1307,19 @@ function removeNode(node: TurnNode): void {
 // pointer drag can be live at a time, and an unmount mid-drag must drop them.
 let activeDrag: { move: (event: MouseEvent) => void; up: () => void } | null = null;
 
+/** Ends the marquee in flight; null while none is being drawn. */
+let endMarquee: (() => void) | null = null;
+
+// Leaving pick mode mid-drag (Esc, the toolbar's ✕ or 浏览, a comparison
+// starting) ends the marquee with it: its window listeners would otherwise
+// re-arm the mode and pick again on the next mouse move.
+watch(
+  () => store.digestPicking,
+  (picking) => {
+    if (!picking) endMarquee?.();
+  },
+);
+
 function selectAnswers(): void {
   selectDigestTurns(
     graph.value.nodes.filter((node) => node.kind === "turn").map((node) => node.id),
@@ -1340,7 +1352,7 @@ function onMouseDown(event: MouseEvent): void {
         box.start,
         end,
       ).map((node) => node.id);
-      const wanted = [...new Set([...prior, ...box.ids])].slice(0, MAX_DIGEST_STORIES);
+      const wanted = [...new Set([...prior, ...box.ids])];
       selectDigestTurns(wanted);
     };
     const up = (): void => {
@@ -1348,10 +1360,12 @@ function onMouseDown(event: MouseEvent): void {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
       activeDrag = null;
+      endMarquee = null;
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
     activeDrag = { move, up };
+    endMarquee = up;
     return;
   }
   loadingAnchorId = null;

@@ -363,6 +363,138 @@ describe("canvas digest picks", () => {
     expect(h.store.digestPicks).toEqual([]);
   });
 
+  it("refuses a turn whose prompt is still an unsent optimistic row", async () => {
+    const h = await bootState();
+    // A prompt just sent shows under a temporary local_* id until the
+    // server's own row lands; a pick made on it could not survive the swap.
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:local_1_0`);
+    expect(h.store.digestPicks).toEqual([]);
+    expect(h.store.digestPicking).toBe(false);
+    expect(h.store.actionError).toContain("完成后再选择");
+    h.state.selectDigestTurns([`${ROOT_A.id}:local_1_0`, `${ROOT_A.id}:a-u1`]);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([`${ROOT_A.id}:a-u1`]);
+  });
+
+  it("keeps picks from other story tabs when a marquee replaces this canvas's", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab(ROOT_A.id);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u1`);
+    await h.state.openCanvasTab(ROOT_B.id);
+    expect(h.state.turnGraph.value.nodes.map((node) => node.id)).toContain(`${ROOT_B.id}:b-u2`);
+    h.state.selectDigestTurns([`${ROOT_B.id}:b-u2`]);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([
+      `${ROOT_A.id}:a-u1`,
+      `${ROOT_B.id}:b-u2`,
+    ]);
+    // The turns this canvas shows are still replaced, not added.
+    h.state.selectDigestTurns([`${ROOT_B.id}:b-u1`]);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([
+      `${ROOT_A.id}:a-u1`,
+      `${ROOT_B.id}:b-u1`,
+    ]);
+  });
+
+  it("reports the selection limit counting the picks kept from other tabs", async () => {
+    const h = await bootState();
+    const limit = h.state.MAX_DIGEST_STORIES;
+    await h.state.openCanvasTab(ROOT_A.id);
+    for (let i = 0; i < limit - 1; i++) {
+      h.state.armDigestPick(ROOT_A.id, `${ROOT_A.id}:turn-${i}`);
+    }
+    await h.state.openCanvasTab(ROOT_B.id);
+    h.state.selectDigestTurns([`${ROOT_B.id}:b-u1`, `${ROOT_B.id}:b-u2`]);
+    expect(h.store.digestPicks).toHaveLength(limit);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toContain(`${ROOT_B.id}:b-u1`);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).not.toContain(
+      `${ROOT_B.id}:b-u2`,
+    );
+    expect(h.store.actionError).toContain(String(limit));
+  });
+
+  it("drops the pick of a turn the user deleted", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab(ROOT_A.id);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u1`);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u2`);
+    const node = h.state.turnGraph.value.nodes.find((item) => item.id === `${ROOT_A.id}:a-u2`);
+    expect(node).toBeTruthy();
+    // The scripted delete only reports success; the listing is what decides.
+    h.histories.set(h.key("codex", ROOT_A.id), [
+      row("a-u1", "user", "甲的第一个问题"),
+      row("a-a1", "assistant", "甲的第一个回答"),
+    ]);
+    h.state.setDigestDialogOpen(true);
+    await h.state.deleteTurn(node as never);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([`${ROOT_A.id}:a-u1`]);
+    expect(h.store.digestDialogOpen).toBe(false);
+  });
+
+  it("keeps the pick when the delete did not remove the turn", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab(ROOT_A.id);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u2`);
+    const node = h.state.turnGraph.value.nodes.find((item) => item.id === `${ROOT_A.id}:a-u2`);
+    await h.state.deleteTurn(node as never);
+    expect(h.store.digestPicks.map((pick) => pick.selectedTurnId)).toEqual([`${ROOT_A.id}:a-u2`]);
+  });
+
+  it("pairs every picked turn with its own pick instead of aligning lists by position", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab(ROOT_A.id);
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u2`);
+    await h.state.openCanvasTab(ROOT_B.id);
+    h.state.toggleDigestPick(ROOT_B.id, `${ROOT_B.id}:b-u1`);
+    expect(
+      h.state.pickedTurns.value.map(({ pick, turn }) => [pick.selectedTurnId, turn.messageId]),
+    ).toEqual([
+      [`${ROOT_A.id}:a-u2`, "a-u2"],
+      [`${ROOT_B.id}:b-u1`, "b-u1"],
+    ]);
+  });
+
+  it("refuses a second start while the first is still creating its branch", async () => {
+    const h = await bootState();
+    h.state.toggleDigestPick(ROOT_A.id, `${ROOT_A.id}:a-u1`);
+    const realFork = h.fork.getMockImplementation();
+    expect(realFork).toBeTypeOf("function");
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.fork.mockImplementationOnce(async (...args) => {
+      await gate;
+      return realFork?.(...args);
+    });
+    const request = {
+      stories: h.store.digestPicks.map((pick) => ({ ...pick })),
+      scope: "turn" as const,
+      model: null,
+      length: "brief" as const,
+    };
+    const settle = async (summaryId: string) => {
+      h.emit({ type: "message.started", sessionId: summaryId, messageId: `ans-${summaryId}` });
+      h.append(summaryId, row(`ans-${summaryId}`, "assistant", "总结完成"));
+      h.emit({ type: "session.idle", sessionId: summaryId });
+      await vi.advanceTimersByTimeAsync(2_000);
+    };
+    const first = h.state.startDigest(request);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(h.fork).toHaveBeenCalledTimes(1);
+    expect(await h.state.startDigest(request)).toBe(false);
+    expect(h.store.actionError).toContain("稍候");
+    expect(h.fork).toHaveBeenCalledTimes(1);
+    release();
+    await vi.advanceTimersByTimeAsync(5);
+    await settle(h.state.digestGroups.at(-1)?.summarySessionId ?? "");
+    expect(await first).toBe(true);
+    // The refusal was only for the overlap: the next start cuts its own branch.
+    const third = h.state.startDigest(request);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(h.fork).toHaveBeenCalledTimes(2);
+    await settle(h.state.digestGroups.at(-1)?.summarySessionId ?? "");
+    expect(await third).toBe(true);
+  });
+
   it("only the canvas switch controls picking and the dialog", async () => {
     const h = await bootState();
     expect(h.settings.labs.parallelModels).toBe(false);
@@ -392,7 +524,7 @@ describe("canvas digest picks", () => {
     expect(h.state.takeSessionMenuRequest()?.sessionId).toBe("sesB");
     await h.state.openCanvasTab("sesB");
     h.state.toggleDigestPick("sesB", "sesB:b-u2");
-    expect(h.state.pickedTurns.value.map((turn) => turn.reply)).toEqual([
+    expect(h.state.pickedTurns.value.map(({ turn }) => turn.reply)).toEqual([
       "甲的第一个回答",
       "乙的第二个回答",
     ]);

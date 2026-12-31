@@ -1,6 +1,6 @@
 import { type BuildGraphOptions, sharedPrefixCount } from "../../shared/canvas-graph";
 import type { DigestPreferences, DigestScope, DigestStorySource } from "../../shared/digest-types";
-import { buildTurns } from "../../shared/turns";
+import { buildTurns, turnMessageRange } from "../../shared/turns";
 import type { ChatMessage, ForkRecord } from "../../shared/types";
 
 /**
@@ -195,6 +195,24 @@ export function buildDigestStoryMaterial(input: DigestStoryInput): DigestStoryMa
     chars,
     lockedTurn: input.scope === "context" ? turn : null,
   };
+}
+
+/**
+ * The text a digest version's summary run wrote: the completed reply to the
+ * branch's first prompt, and nothing after it. A follow-up asked in the
+ * same branch is a later turn, never the summary a version card promises.
+ */
+export function digestReplyOf(messages: readonly ChatMessage[]): string {
+  const first = messages.find((message) => message.role === "user");
+  if (!first) return "";
+  const range = turnMessageRange(messages, first.id);
+  if (!range) return "";
+  const reply = messages
+    .slice(range.start + 1, range.end)
+    .filter((message) => message.role === "assistant")
+    .at(-1);
+  if (!reply || reply.completedAt === null || reply.finish === "tool-calls") return "";
+  return reply.text.trim();
 }
 
 /** The record each source contributes to the digest (and its versions). */

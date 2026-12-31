@@ -16,6 +16,7 @@ const dictionary = {
   storyHint: { zh: "选择要收录的故事", en: "Pick the stories to include" },
   maxed: { zh: "最多 {max} 项", en: "Up to {max} sources" },
   noSources: { zh: "请先在画布上选择回答", en: "Select answers on the canvas first" },
+  noStories: { zh: "尚未选择故事", en: "No stories picked yet" },
   empty: {
     zh: "还没有打开的故事。先在画布上打开几条故事。",
     en: "No stories open yet. Open some stories on the canvas first.",

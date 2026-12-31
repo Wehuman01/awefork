@@ -150,16 +150,28 @@ describe("normalizeSettings", () => {
     ).toBe(false);
   });
 
-  it("migrates the legacy digest opt-out to a standalone canvas preference", () => {
+  it("migrates the legacy digest opt-out only for someone who had the digest", () => {
     expect(normalizeSettings({}).labs.canvasSelection).toBe(true);
-    const parallel = { digest: false };
-    expect(normalizeSettings({ labs: { parallel } }).labs.canvasSelection).toBe(false);
+    // The old digest lived behind the multi-model switch. A user who never
+    // turned that on never had a digest to opt out of, whatever the stale
+    // nested row says — the standalone selection starts on for them.
     expect(
-      normalizeSettings({ labs: { canvasSelection: true, parallel } }).labs.canvasSelection,
+      normalizeSettings({ labs: { parallelModels: false, parallel: { digest: false } } }).labs
+        .canvasSelection,
     ).toBe(true);
-    expect(normalizeSettings({ labs: { parallel: { digest: "off" } } }).labs.canvasSelection).toBe(
-      true,
-    );
+    expect(
+      normalizeSettings({ labs: { parallelModels: true, parallel: { digest: false } } }).labs
+        .canvasSelection,
+    ).toBe(false);
+    const parallel = { digest: false };
+    expect(
+      normalizeSettings({ labs: { canvasSelection: true, parallelModels: true, parallel } }).labs
+        .canvasSelection,
+    ).toBe(true);
+    expect(
+      normalizeSettings({ labs: { parallelModels: true, parallel: { digest: "off" } } }).labs
+        .canvasSelection,
+    ).toBe(true);
   });
 
   it("shows every overview trigger stat until one is turned off", () => {

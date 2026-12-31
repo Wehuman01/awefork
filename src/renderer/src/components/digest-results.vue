@@ -6,7 +6,13 @@
       <span v-if="historical" class="dg-historical" :title="dt('historical')">{{ dt("historical") }}</span>
     </header>
 
-    <p v-if="group.status === 'running'" class="dg-running">{{ dt("running") }}</p>
+    <!-- An earlier version is read-only history: its own text is on record,
+         whatever became of the newest run (failed, unknown or in flight). -->
+    <template v-if="historical">
+      <p v-if="!shownText" class="dg-hint">{{ dt("historicalLoading") }}</p>
+      <MarkdownView v-else class="dg-text" :source="shownText" />
+    </template>
+    <p v-else-if="group.status === 'running'" class="dg-running">{{ dt("running") }}</p>
     <template v-else-if="group.status === 'failed'">
       <p class="dg-error">{{ group.error ?? dt("failed") }}</p>
       <p class="dg-hint">{{ dt("failed") }}</p>
@@ -47,6 +53,7 @@
 import { computed } from "vue";
 import type { DigestGroup, DigestStorySource } from "../../../shared/digest-types";
 import { dt } from "../digest-i18n";
+import { digestReplyOf } from "../digest-sources";
 import { t } from "../i18n";
 import { store } from "../state";
 import { MarkdownView } from "./markdown-view";
@@ -92,19 +99,7 @@ const shownText = computed(() => {
   // without a fetch.
   const version = viewedVersion.value;
   if (!version) return "";
-  const rows = store.messagesBySession[version.sessionId] ?? [];
-  const firstUser = rows.find((message) => message.role === "user");
-  if (!firstUser) return "";
-  const reply = rows
-    .filter(
-      (message) =>
-        message.role === "assistant" &&
-        message.createdAt >= firstUser.createdAt &&
-        message.completedAt !== null &&
-        message.finish !== "tool-calls",
-    )
-    .at(-1);
-  return reply?.text.trim() ?? "";
+  return digestReplyOf(store.messagesBySession[version.sessionId] ?? []);
 });
 
 /** Sources as the viewed version recorded them, not as the newest run saw them. */

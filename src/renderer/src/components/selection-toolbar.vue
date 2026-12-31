@@ -72,9 +72,9 @@ function compare(): void {
 }
 async function copyPicks(): Promise<void> {
   const text = pickedTurns.value
-    .map((turn, index) =>
+    .map(({ pick, turn }, index) =>
       [
-        `## ${index + 1}. ${picks.value[index]?.title ?? turn.title}`,
+        `## ${index + 1}. ${pick.title}`,
         turn.prompt ? `### ${dt("prompt")}\n${turn.prompt}` : "",
         `### ${dt("answer")}\n${turn.reply || t("cmp.noText")}`,
       ]
