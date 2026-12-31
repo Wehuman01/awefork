@@ -239,6 +239,35 @@ describe("canvas summary context", () => {
     ]);
   });
 
+  it("resolves a parked inherited turn after the fork rewrites message ids", () => {
+    const result = buildDigestStoryMaterial(
+      input({
+        sessionId: "child",
+        path: ["root", "child"],
+        selectedTurnId: "child:copy-base",
+        scope: "context",
+        lineage: { child: { parentId: "root", atMessageId: "base" } },
+        messages: {
+          root: [
+            user("base", "共同问题"),
+            assistant("orig", "共有上文"),
+            user("later", "父分支后续"),
+          ],
+          child: [
+            user("copy-base", "共同问题"),
+            assistant("copy-reply", "共有上文"),
+            user("own", "自己的问题"),
+            assistant("own-reply", "自己的回答"),
+          ],
+        },
+      }),
+    );
+
+    expect(result.turns.map((turn) => turn.messageId)).toEqual(["base"]);
+    expect(result.lockedTurn?.sourceKey).toBe("root:base");
+    expect(sourceRecordOf(result).turnMessageId).toBe("root:base");
+  });
+
   it("honors empty-context forks and always retains the selected turn under budget pressure", () => {
     const result = buildDigestStoryMaterial(
       input({

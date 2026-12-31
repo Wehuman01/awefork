@@ -124,6 +124,7 @@ export function buildDigestStoryMaterial(input: DigestStoryInput): DigestStoryMa
   // Canonicalize copied IDs so two forks can cite the same prefix just once.
   const all: DigestTurn[] = [];
   const canonical = new Map<string, string>();
+  const canonicalByPick = new Map<string, string>();
   const graphOptions: BuildGraphOptions = {
     sessions: [],
     lineage: (input.lineage ?? {}) as BuildGraphOptions["lineage"],
@@ -143,7 +144,9 @@ export function buildDigestStoryMaterial(input: DigestStoryInput): DigestStoryMa
           parent.sourceKey ??
           `${parent.sessionId}:${parent.messageId}`)
         : (turn.sourceKey ?? `${turn.sessionId}:${turn.messageId}`);
-      canonical.set(turn.sourceKey ?? `${turn.sessionId}:${turn.messageId}`, sourceKey);
+      const originalKey = turn.sourceKey ?? `${turn.sessionId}:${turn.messageId}`;
+      canonical.set(originalKey, sourceKey);
+      canonicalByPick.set(originalKey, sourceKey);
       return sourceKey === turn.sourceKey ? turn : { ...turn, sourceKey };
     });
     if (input.scope === "story") {
@@ -155,8 +158,13 @@ export function buildDigestStoryMaterial(input: DigestStoryInput): DigestStoryMa
       all.push(...rows);
     }
   }
-  const index = input.selectedTurnId
-    ? all.findIndex((turn) => `${turn.sessionId}:${turn.messageId}` === input.selectedTurnId)
+  const selectedKey = input.selectedTurnId
+    ? (canonicalByPick.get(input.selectedTurnId) ?? input.selectedTurnId)
+    : null;
+  const index = selectedKey
+    ? all.findIndex(
+        (turn) => (turn.sourceKey ?? `${turn.sessionId}:${turn.messageId}`) === selectedKey,
+      )
     : all.length - 1;
   const turn = all[index] ?? null;
   if (input.scope === "turn" || (input.scope === "context" && !turn)) {
