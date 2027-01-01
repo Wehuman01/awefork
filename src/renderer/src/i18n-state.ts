@@ -114,6 +114,10 @@ export const dict: Record<string, Entry> = {
     zh: "总结输入过长（最多 {max} 字符），请减少来源或缩短回答。",
     en: "The digest input is too large (up to {max} characters). Remove a source or shorten the answers.",
   },
+  "state.digestFinishedClosedTab": {
+    zh: "总结完成。来源标签已关闭，可从原故事打开总结分支。",
+    en: "Digest finished. The source tab is closed; open the digest branch from its story.",
+  },
   "state.compressForkTitle": {
     zh: "🧹 压缩 · {title}",
     en: "🧹 Compact · {title}",

@@ -2885,22 +2885,24 @@ export async function selectSession(
 async function landFromSource(
   sourceSessionId: string,
   sessionId: string,
-  options: { focus?: boolean } = {},
+  options: { focus?: boolean; allowCurrentTabFallback?: boolean } = {},
   backend: BackendId = state.activeBackend,
   generation: number = workspaceGeneration,
-): Promise<void> {
-  if (backend !== state.activeBackend || generation !== workspaceGeneration) return;
+): Promise<boolean> {
+  if (backend !== state.activeBackend || generation !== workspaceGeneration) return false;
   const sourceRoot = storyRootOf(visibleSessions.value, state.lineage, sourceSessionId);
   const tab =
     sourceRoot === null ? undefined : state.canvasTabs.find((t) => t.rootId === sourceRoot);
   if (!tab || tab.id === state.activeCanvasTabId) {
+    if (!tab && options.allowCurrentTabFallback === false) return false;
     await selectSession(sessionId, options);
-    return;
+    return true;
   }
   // selectSession stays silent on a session the listing dropped; so does the park.
   const session = visibleSessions.value.find((s) => s.id === sessionId);
-  if (!session) return;
+  if (!session) return false;
   parkSessionOnTab(tab, session);
+  return true;
 }
 
 /**
@@ -7915,13 +7917,14 @@ async function runDigestSummary(
     // canvas has it — a jump they would otherwise have to hunt for. The
     // summary run takes minutes: a tab clicked meanwhile is not taken over.
     if (generation === workspaceGeneration && group.status === "done" && group.summarySessionId) {
-      void landFromSource(
+      const landed = await landFromSource(
         group.anchorSessionId,
         group.summarySessionId,
-        {},
+        { allowCurrentTabFallback: false },
         group.backend,
         generation,
       );
+      if (!landed) flashInfoToast(t("state.digestFinishedClosedTab"));
     }
   }
 }

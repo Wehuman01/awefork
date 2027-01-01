@@ -537,6 +537,37 @@ describe("canvas digest picks", () => {
     }
   });
 
+  it("does not take over the active tab when the digest source tab was closed", async () => {
+    const h = await bootState();
+    await h.state.openCanvasTab("sesA");
+    h.state.toggleDigestPick("sesA", "sesA:a-u2");
+    const sourceTab = h.store.activeCanvasTabId;
+    expect(sourceTab).toBeTruthy();
+    await h.state.openCanvasTab("sesB");
+    h.state.toggleDigestPick("sesB", "sesB:b-u2");
+    const task = h.state.startDigest({
+      stories: h.store.digestPicks.map((pick) => ({ ...pick })),
+      scope: "context",
+      length: "brief",
+      model: null,
+    });
+    await vi.advanceTimersByTimeAsync(5);
+    await h.state.closeCanvasTab(sourceTab as string);
+    const activeTab = h.store.activeCanvasTabId;
+    const selected = h.store.selectedId;
+    const summaryId = h.state.digestGroups[0]?.summarySessionId ?? "";
+
+    h.emit({ type: "message.started", sessionId: summaryId, messageId: `ans-${summaryId}` });
+    h.append(summaryId, row(`ans-${summaryId}`, "assistant", "done"));
+    h.emit({ type: "session.idle", sessionId: summaryId });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await task;
+
+    expect(h.store.activeCanvasTabId).toBe(activeTab);
+    expect(h.store.selectedId).toBe(selected);
+    expect(h.store.infoToast).toContain("总结完成");
+  });
+
   it("keeps picks from other story tabs when a marquee replaces this canvas's", async () => {
     const h = await bootState();
     await h.state.openCanvasTab(ROOT_A.id);
