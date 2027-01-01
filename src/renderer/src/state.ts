@@ -80,6 +80,7 @@ import {
   type DigestStoryMaterial,
   type DigestTurn,
   digestTurnsOfSession,
+  MAX_DIGEST_INPUT_CHARS,
   sourceRecordOf,
 } from "./digest-sources";
 import { digestRecordFromGroup } from "./digests";
@@ -7467,6 +7468,13 @@ function digestSourcePending(
   );
 }
 
+function digestInputError(materials: readonly DigestStoryMaterial[]): string | null {
+  const chars = materials.reduce((total, material) => total + material.chars, 0);
+  return chars > MAX_DIGEST_INPUT_CHARS
+    ? t("state.digestInputTooLarge", { max: MAX_DIGEST_INPUT_CHARS })
+    : null;
+}
+
 /** Load (or reuse) the rows of every session on a story's path. */
 async function loadStoryMessages(
   path: readonly string[],
@@ -7631,6 +7639,11 @@ async function prepareDigest(
     state.actionError = t("state.digestNoTurns", { titles: empty.join(listSep.value) });
     return null;
   }
+  const inputError = digestInputError(materials);
+  if (inputError) {
+    state.actionError = inputError;
+    return null;
+  }
 
   // The first story hosts the digest: its parked tip is the fork base and
   // its clicked turn (when it has one) is where the ✂ branch hangs.
@@ -7790,6 +7803,11 @@ async function resummarizeDigestNow(group: DigestGroup): Promise<void> {
   }
   if (materials.length === 0 || materials.length !== group.sources.length) {
     state.actionError = t("state.digestSourcesGone");
+    return;
+  }
+  const inputError = digestInputError(materials);
+  if (inputError) {
+    state.actionError = inputError;
     return;
   }
   let forked: SessionSummary;

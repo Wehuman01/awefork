@@ -26,6 +26,9 @@ export const MAX_TURNS_PER_STORY = 20;
 /** Character budget per story, applied after the turn cap. */
 export const MAX_CHARS_PER_STORY = 8_000;
 
+/** Shared budget for all source material in one digest request. */
+export const MAX_DIGEST_INPUT_CHARS = 64_000;
+
 /** One turn of a story: the user prompt plus the assistant replies to it. */
 export interface DigestTurn {
   sessionId: string;

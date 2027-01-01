@@ -788,6 +788,43 @@ describe("canvas digest picks", () => {
     expect(sent).toContain("【2 · 故事乙】");
   });
 
+  it("refuses a digest whose combined input exceeds the total budget", async () => {
+    const h = await bootState();
+    h.histories.set(
+      h.key("codex", "sesA"),
+      Array.from({ length: 12 }, (_, index) => [
+        row(`q-${index}`, "user", `问题 ${index}`),
+        row(`a-${index}`, "assistant", "答".repeat(20_000)),
+      ]).flat(),
+    );
+    await h.state.selectSession("sesA");
+    h.state.selectDigestTurns(h.state.turnGraph.value.nodes.map((node) => node.id));
+    h.holdPrompts();
+    const done = h.state.startDigest({
+      stories: h.store.digestPicks.map((pick) => ({ ...pick })),
+      scope: "context",
+      length: "brief",
+      model: null,
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(5);
+      expect(h.fork).not.toHaveBeenCalled();
+      expect(h.prompt).not.toHaveBeenCalled();
+      expect(h.store.actionError).toContain("输入过长");
+    } finally {
+      if (h.fork.mock.calls.length > 0) {
+        h.releasePrompts();
+        const id = h.state.digestGroups.at(-1)?.summarySessionId ?? "";
+        h.emit({ type: "message.started", sessionId: id, messageId: `ans-${id}` });
+        h.append(id, row(`ans-${id}`, "assistant", "done"));
+        h.emit({ type: "session.idle", sessionId: id });
+        await vi.advanceTimersByTimeAsync(2_000);
+        await done;
+      }
+    }
+  });
+
   it("fails with the reason when no picked story has turns", async () => {
     const h = await bootState();
     h.state.armDigestPick(ROOT_F.id, null);

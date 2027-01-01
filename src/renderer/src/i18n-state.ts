@@ -110,6 +110,10 @@ export const dict: Record<string, Entry> = {
     zh: "找不到原始回合，历史版本仍可查看。",
     en: "A source is unavailable. Earlier summaries remain readable.",
   },
+  "state.digestInputTooLarge": {
+    zh: "总结输入过长（最多 {max} 字符），请减少来源或缩短回答。",
+    en: "The digest input is too large (up to {max} characters). Remove a source or shorten the answers.",
+  },
   "state.compressForkTitle": {
     zh: "🧹 压缩 · {title}",
     en: "🧹 Compact · {title}",

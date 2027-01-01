@@ -645,6 +645,53 @@ describe("story digests", () => {
     view.app.unmount();
   });
 
+  it("refuses an over-budget re-summary without replacing the previous version", async () => {
+    const h = await bootState();
+    h.histories.set(
+      h.key("codex", "sesA"),
+      Array.from({ length: 12 }, (_, index) => [
+        row(`q-${index}`, "user", `问题 ${index}`),
+        row(`a-${index}`, "assistant", "短回答"),
+      ]).flat(),
+    );
+    const stories = Array.from({ length: 12 }, (_, index) => ({
+      sessionId: "sesA",
+      storyRootId: "sesA",
+      selectedTurnId: `sesA:q-${index}`,
+      title: `问题 ${index}`,
+    }));
+    await runDigest(h, { stories, scope: "turn", model: null, length: "brief" });
+    const group = required(h.state.digestGroups[0]);
+    h.histories.set(
+      h.key("codex", "sesA"),
+      Array.from({ length: 12 }, (_, index) => [
+        row(`q-${index}`, "user", `问题 ${index}`),
+        row(`a-${index}`, "assistant", "答".repeat(20_000)),
+      ]).flat(),
+    );
+    h.holdPrompts();
+    const again = h.state.resummarizeDigest(group.id);
+
+    try {
+      await vi.advanceTimersByTimeAsync(5);
+      expect(h.fork).toHaveBeenCalledTimes(1);
+      expect(h.prompt).toHaveBeenCalledTimes(1);
+      expect(group.status).toBe("done");
+      expect(group.text).toBe("跨故事总结完成");
+      expect(h.store.actionError).toContain("输入过长");
+    } finally {
+      if (h.fork.mock.calls.length > 1) {
+        h.releasePrompts();
+        const id = group.summarySessionId ?? "";
+        h.emit({ type: "message.started", sessionId: id, messageId: `ans-${id}` });
+        h.append(id, row(`ans-${id}`, "assistant", "done"));
+        h.emit({ type: "session.idle", sessionId: id });
+        await vi.advanceTimersByTimeAsync(2_000);
+        await again;
+      }
+    }
+  });
+
   it("restores a persisted digest as inert history", async () => {
     const restored = normalizeDigestGroup({
       id: "digest-old",
