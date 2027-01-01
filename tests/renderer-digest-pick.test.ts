@@ -587,6 +587,52 @@ describe("canvas digest picks", () => {
     ]);
   });
 
+  it("stops resolving marquee picks after the shared selection limit", async () => {
+    const h = await bootState();
+    const count = 200;
+    let idReads = 0;
+    let guard = false;
+    const sessions = Array.from({ length: count }, (_, index) => {
+      const id = `perf-${index}`;
+      const session = {
+        ...root(id, `故事 ${index}`),
+        parentSessionId: index === 0 ? null : "perf-0",
+        origin: index === 0 ? ("root" as const) : ("fork" as const),
+      };
+      Object.defineProperty(session, "id", {
+        enumerable: true,
+        get() {
+          idReads += 1;
+          if (guard && idReads > 5_000) throw new Error("resolved past the selection limit");
+          return id;
+        },
+      });
+      h.histories.set(h.key("codex", id), [
+        row(`u-${index}`, "user", `问题 ${index}`, { createdAt: 100 + index }),
+        row(`a-${index}`, "assistant", `回答 ${index}`, { createdAt: 101 + index }),
+      ]);
+      return session;
+    });
+    window.awefork.sessions = async () => ({ sessions, lineage: {} });
+    await h.state.refreshSessions();
+    for (let index = 0; index < count; index += 1) {
+      await h.state.selectSession(`perf-${index}`);
+    }
+    await h.state.selectSession("perf-0");
+    const ids = h.state.turnGraph.value.nodes
+      .filter((node) => node.kind === "turn")
+      .map((node) => node.id);
+    expect(ids).toHaveLength(count);
+    void h.state.visibleSessions.value;
+    idReads = 0;
+    guard = true;
+
+    h.state.selectDigestTurns(ids);
+
+    expect(h.store.digestPicks).toHaveLength(h.state.MAX_DIGEST_STORIES);
+    expect(idReads).toBeLessThanOrEqual(5_000);
+  });
+
   it("reports the selection limit counting the picks kept from other tabs", async () => {
     const h = await bootState();
     const limit = h.state.MAX_DIGEST_STORIES;

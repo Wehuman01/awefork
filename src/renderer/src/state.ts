@@ -303,36 +303,47 @@ export function selectDigestTurns(turnIds: readonly string[]): void {
   const shown = new Set(turnGraph.value.nodes.map((node) => node.sessionId));
   const ids = [...new Set(turnIds)];
   const current = new Map(state.digestPicks.map((pick) => [pick.selectedTurnId, pick] as const));
+  const elsewhere = state.digestPicks.filter(
+    (pick) => pick.selectedTurnId === null || !shown.has(pick.sessionId),
+  );
+  const elsewhereSet = new Set(elsewhere);
+  const limit = Math.max(0, MAX_DIGEST_STORIES - elsewhere.length);
   const skippedRunning: string[] = [];
-  const resolved = ids
-    .flatMap((id) => {
-      const node = nodes.get(id);
-      if (node?.kind !== "turn" || isUnsentTurn(node.sessionId, node.id)) return [];
-      if (isDigestTurnPending(node.sessionId, node.id)) {
-        skippedRunning.push(id);
-        return [];
-      }
-      return [current.get(id) ?? digestPickOfCard(node.sessionId, id)];
-    })
-    .filter((pick): pick is DigestStoryPick => pick !== null);
+  const resolved: DigestStoryPick[] = [];
+  let index = 0;
+  for (; index < ids.length && resolved.length < limit; index += 1) {
+    const id = ids[index];
+    if (!id) continue;
+    const node = nodes.get(id);
+    if (node?.kind !== "turn" || isUnsentTurn(node.sessionId, node.id)) continue;
+    if (isDigestTurnPending(node.sessionId, node.id)) {
+      skippedRunning.push(id);
+      continue;
+    }
+    const pick = current.get(id) ?? digestPickOfCard(node.sessionId, id);
+    if (pick) resolved.push(pick);
+  }
+  const maxed =
+    resolved.length >= limit && ids.slice(index).some((id) => nodes.get(id)?.kind === "turn");
 
   // Replace this canvas's old set without moving retained picks (or picks from
   // other tabs). Only new turns append, so the first source stays the host.
   const resolvedIds = new Set(resolved.map((pick) => pick.selectedTurnId));
   const merged = state.digestPicks.filter(
     (pick) =>
+      elsewhereSet.has(pick) ||
       pick.selectedTurnId === null ||
       !shown.has(pick.sessionId) ||
       resolvedIds.has(pick.selectedTurnId),
   );
   for (const pick of resolved) {
-    const index = merged.findIndex((kept) => kept.selectedTurnId === pick.selectedTurnId);
-    if (index >= 0) merged[index] = pick;
+    const keptIndex = merged.findIndex((kept) => kept.selectedTurnId === pick.selectedTurnId);
+    if (keptIndex >= 0) merged[keptIndex] = pick;
     else merged.push(pick);
   }
   state.digestPicks = merged.slice(0, MAX_DIGEST_STORIES);
   state.actionError =
-    merged.length > MAX_DIGEST_STORIES
+    maxed || merged.length > MAX_DIGEST_STORIES
       ? t("state.digestPicksMaxed", { max: MAX_DIGEST_STORIES })
       : skippedRunning.length > 0
         ? t("state.digestPickPending")
